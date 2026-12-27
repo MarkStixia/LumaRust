@@ -199,13 +199,14 @@ impl MonitorBackend for MockBackend {
         state.brightness.insert(id.clone(), value);
         state.set_history.push((id.clone(), value));
 
-        // Эмуляция программного оверлея: alpha = brightness, жёсткий кламп ≤ 217 (85%).
+        // Эмуляция программного оверлея: оверлей затемняет монитор, чем ниже яркость —
+        // тем плотнее чёрный оверлей. brightness 100% -> alpha 0 (скрыт), 0% -> alpha 217.
         let is_overlay = state
             .monitors
             .iter()
             .any(|m| m.id == *id && m.backend_kind == BackendKind::SoftwareOverlay);
         if is_overlay {
-            let alpha = (u32::from(value) * 217 / 100).min(217) as u8;
+            let alpha = (100u32.saturating_sub(u32::from(value)) * 217 / 100).min(217) as u8;
             tracing::info!(%id, alpha, "mock overlay: set alpha");
             state.overlay_alpha.insert(id.clone(), alpha);
         }
@@ -295,11 +296,14 @@ mod tests {
         let backend = fast();
         let overlay_id = MonitorId::new(r"overlay|\\.\DISPLAY3\Virtual Secondary Display");
         backend.set_brightness(&overlay_id, 100).await.unwrap();
-        // 100% -> alpha 217 (жёсткий кламп 85%).
-        assert_eq!(backend.overlay_alpha(&overlay_id), 217);
+        // 100% -> alpha 0 (оверлей скрыт, SW_HIDE).
+        assert_eq!(backend.overlay_alpha(&overlay_id), 0);
         backend.set_brightness(&overlay_id, 50).await.unwrap();
-        // 50% -> alpha 108 (50 * 217 / 100).
+        // 50% -> alpha 108 ((100-50) * 217 / 100).
         assert_eq!(backend.overlay_alpha(&overlay_id), 108);
+        backend.set_brightness(&overlay_id, 0).await.unwrap();
+        // 0% -> alpha 217 (жёсткий кламп 85%).
+        assert_eq!(backend.overlay_alpha(&overlay_id), 217);
     }
 
     #[tokio::test]

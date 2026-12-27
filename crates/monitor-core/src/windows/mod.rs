@@ -12,7 +12,12 @@ use crate::models::{BackendKind, BrightnessRange, ConnectionType, MonitorId, Mon
 
 mod ddc;
 mod display;
+mod gamma;
+mod overlay;
 mod wmi;
+
+pub use gamma::GammaBackend;
+pub use overlay::{OverlayCmd, OverlayManager};
 
 /// Бэкенд поверх реальных Win32-вызовов (DDC/CI + WMI + SDR white level).
 #[derive(Debug, Default)]
