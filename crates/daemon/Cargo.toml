@@ -1,0 +1,15 @@
+[package]
+name = "lumarust-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "LumaRust daemon: владелец бэкенда мониторов, IPC-сервер и конфиг"
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

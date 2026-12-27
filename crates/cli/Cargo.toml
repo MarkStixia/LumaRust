@@ -1,0 +1,12 @@
+[package]
+name = "lumarust-cli"
+version = "0.1.0"
+edition = "2021"
+description = "LumaRust CLI client: управление яркостью мониторов через daemon IPC"
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+lumarust-daemon = { path = "../daemon" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
