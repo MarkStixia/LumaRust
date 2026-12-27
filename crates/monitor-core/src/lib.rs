@@ -13,5 +13,11 @@ pub mod mock;
 pub mod models;
 pub mod worker;
 
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 pub use backend::{BackendError, MonitorBackend};
 pub use models::{BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
+
+#[cfg(target_os = "windows")]
+pub use windows::WindowsBackend;
