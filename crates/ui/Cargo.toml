@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "LumaRust Slint flyout UI (Fluent-стиль, Windows 11)"
 
+[[bin]]
+name = "lumarust"
+path = "src/main.rs"
+
 [dependencies]
 lumarust-daemon = { path = "../daemon" }
 monitor-core = { path = "../monitor-core" }

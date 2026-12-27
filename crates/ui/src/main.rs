@@ -8,6 +8,10 @@
 //! Бэкенд: на Windows — настоящий (DDC/CI + WMI + overlay/gamma), иначе MockBackend;
 //! `--mock` принудительно MockBackend даже на Windows (превью без железа).
 
+// GUI-subsystem: при запуске двойным кликом не открывать консольное окно
+// (трей-приложение). На не-Windows таргетах атрибут игнорируется.
+#![windows_subsystem = "windows"]
+
 #[cfg(target_os = "windows")]
 mod win_native;
 
