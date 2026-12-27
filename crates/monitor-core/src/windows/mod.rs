@@ -30,10 +30,13 @@ pub(crate) fn wide_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Построить `windows::core::Error` из Win32-кода (для DisplayConfig/DDC/CI, где
-/// возврат — `WIN32_ERROR`/BOOL, а не HRESULT).
+/// Конвертировать Win32-код ошибки (`GetLastError`) в `Error`.
+///
+/// Сырой код нельзя класть в `HRESULT` напрямую: Win32-ошибки должны проходить
+/// через `HRESULT_FROM_WIN32`, т.е. получать флаг `0x8007xxxx` (facility Win32).
+/// `WIN32_ERROR::to_hresult()` делает это корректно (`(code & 0xFFFF) | 0x80070000`).
 pub(crate) fn win32_error(code: i32) -> windows::core::Error {
-    windows::core::Error::from_hresult(windows::core::HRESULT(code))
+    windows::core::Error::from(windows::Win32::Foundation::WIN32_ERROR(code as u32))
 }
 
 fn backend_io<E: std::fmt::Display>(e: E) -> BackendError {
@@ -74,13 +77,18 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
     let mut result: Vec<MonitorInfo> = Vec::new();
 
     for mon in ddcci {
-        // Если панель видна и в WMI (встроенный экран), отдаём приоритет WMI-управлению.
-        let code_hex = mon
-            .edid_product_code
-            .map(|c| format!("{:04X}", c))
-            .unwrap_or_default();
-        let is_wmi_panel =
-            !code_hex.is_empty() && wmi_upper.iter().any(|inst| inst.contains(&code_hex));
+        // Дедупликация DDC/CI ↔ WMI. Встроенная панель часто видна обоими способами;
+        // чтобы не дублировать её в списке, склеиваем пару по EDID product code:
+        // DDC/CI-монитор, чей product code встречается в InstanceName WMI-панели, —
+        // та же физическая панель и управляется через WMI.
+        //
+        // Два одинаковых внешних монитора одной модели НЕ склеиваются: у них разные
+        // device_path, и они не встречаются в WMI (`WmiMonitorBrightness` существует
+        // только для встроенных панелей), поэтому оба остаются в списке как DDC/CI.
+        let code_hex = mon.edid_product_code.map(|c| format!("{:04X}", c));
+        let is_wmi_panel = code_hex
+            .as_deref()
+            .is_some_and(|code| wmi_upper.iter().any(|inst| inst.contains(code)));
         if is_wmi_panel {
             continue;
         }

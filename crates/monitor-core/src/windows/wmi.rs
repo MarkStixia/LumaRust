@@ -1,14 +1,74 @@
 //! WMI `root\wmi`: яркость встроенных панелей
 //! (`WmiMonitorBrightness` / `WmiSetBrightness`).
 
+use std::sync::Once;
+
 use windows::core::BSTR;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_UI1};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_GENERIC_FLAG_TYPE,
 };
 
 use super::win32_error;
+
+static COM_SECURITY: Once = Once::new();
+
+/// RAII-гарант инициализации COM на потоке `spawn_blocking`.
+///
+/// Потоки tokio — «сырые» OS-потоки без COM-апартамента, поэтому перед WMI-вызовами
+/// нужен `CoInitializeEx(COINIT_MULTITHREADED)`. `CoUninitialize` вызывается только
+/// если инициализацию выполнили сами (`S_OK`/`S_FALSE`); при `RPC_E_CHANGED_MODE`
+/// поток уже в другой модели (STA) — COM доступен, своей инициализации нет.
+struct ComGuard {
+    owns_apartment: bool,
+}
+
+impl ComGuard {
+    fn new() -> windows::core::Result<Self> {
+        // Однократная процессная настройка безопасности COM (нужна для WMI/DCOM).
+        COM_SECURITY.call_once(|| {
+            if let Err(e) = unsafe {
+                CoInitializeSecurity(
+                    None,
+                    -1,
+                    None,
+                    None,
+                    RPC_C_AUTHN_LEVEL_DEFAULT,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                    None,
+                    EOAC_NONE,
+                    None,
+                )
+            } {
+                tracing::warn!(%e, "CoInitializeSecurity failed; continuing");
+            }
+        });
+
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let owns = hr == S_OK || hr == S_FALSE;
+        if !owns && hr != RPC_E_CHANGED_MODE {
+            return Err(windows::core::Error::from_hresult(hr));
+        }
+        Ok(Self {
+            owns_apartment: owns,
+        })
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.owns_apartment {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 /// Встроенная панель, видимая через WMI.
 #[derive(Debug, Clone)]
@@ -32,6 +92,7 @@ unsafe fn connect() -> windows::core::Result<IWbemServices> {
 
 /// Перечислить встроенные панели и их текущую яркость.
 pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor>> {
+    let _com = ComGuard::new()?;
     let services = connect()?;
     let set = services.ExecQuery(
         &BSTR::from("WQL"),
@@ -73,6 +134,7 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
 
 /// Установить яркость встроенной панели через метод `WmiSetBrightness`.
 pub unsafe fn set_wmi_brightness(instance_name: &str, value: u8) -> windows::core::Result<()> {
+    let _com = ComGuard::new()?;
     let services = connect()?;
     let path = format!(
         "WmiMonitorBrightnessMethods.InstanceName=\"{}\"",

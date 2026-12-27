@@ -6,18 +6,31 @@ use windows::core::BOOL;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
     QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_TYPE,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{GetLastError, LPARAM, LUID, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 
 use super::{wide_to_string, win32_error};
 
-/// `DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL` (=12 по Windows SDK).
+/// Недокументированный `DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL`.
+///
+/// В `wingdi.h` значение `12` занято под `DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION`,
+/// поэтому реальный тип SET — `-17` (`0xFFFFFFEF`), как в `win32-displayconfig` из Twinkle Tray.
 /// В крейте `windows` 0.101 константа отсутствует — определяем вручную.
-pub const SDR_WHITE_LEVEL_SET: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(12);
+pub const SDR_WHITE_LEVEL_SET: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(-17);
+
+/// Структура запроса `SET_SDR_WHITE_LEVEL`: header + `finalValue` (целевой SDR white level в нитах).
+///
+/// Отличается от GET-варианта `DISPLAYCONFIG_SDR_WHITE_LEVEL` (поле `SDRWhiteLevel`):
+/// драйвер читает целевое значение из `finalValue`, расположенного сразу за header.
+#[repr(C)]
+pub struct DisplayConfigSetSdrWhiteLevel {
+    pub header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    pub final_value: u32,
+}
 
 /// Активный вывод/монитор из `QueryDisplayConfig`.
 #[derive(Debug, Clone)]
@@ -117,12 +130,15 @@ pub unsafe fn get_sdr_white_level(entry: &DisplayEntry) -> windows::core::Result
 /// Записать SDR white level. Для HDR-панели обычно требует предварительно
 /// включённый advanced color state (`SET_ADVANCED_COLOR_STATE`).
 pub unsafe fn set_sdr_white_level(entry: &DisplayEntry, level: u32) -> windows::core::Result<()> {
-    let mut info = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
-    info.header.r#type = SDR_WHITE_LEVEL_SET;
-    info.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
-    info.header.adapterId = entry.adapter_luid;
-    info.header.id = entry.target_id;
-    info.SDRWhiteLevel = level;
+    let info = DisplayConfigSetSdrWhiteLevel {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: SDR_WHITE_LEVEL_SET,
+            size: size_of::<DisplayConfigSetSdrWhiteLevel>() as u32,
+            adapterId: entry.adapter_luid,
+            id: entry.target_id,
+        },
+        final_value: level,
+    };
     let ok = DisplayConfigSetDeviceInfo(&info.header);
     if ok == 0 {
         return Err(win32_error(GetLastError().0 as i32));
