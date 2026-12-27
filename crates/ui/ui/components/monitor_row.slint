@@ -1,0 +1,44 @@
+import { HorizontalBox } from "std-widgets.slint";
+import { BrightnessSlider } from "brightness_slider.slint";
+
+// Строка монитора в списке flyout'а.
+export component MonitorRow {
+    in property <string> name;
+    in property <float> brightness;
+    in property <string> brightness-text;
+    in property <bool> is-software;
+
+    HorizontalBox {
+        spacing: 8px;
+        padding: 4px;
+        Text {
+            text: root.name;
+            color: #FFFFFF;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if root.is-software : Rectangle {
+            width: 24px;
+            height: 18px;
+            border-radius: 4px;
+            background: #B99AFF33;
+            Text {
+                text: "SW";
+                color: #B99AFF;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+        Text {
+            text: root.brightness-text;
+            color: root.brightness < 0 ? #B99AFF : #C5C5C5;
+            vertical-alignment: center;
+            min-width: 40px;
+        }
+        BrightnessSlider {
+            value: root.brightness;
+            width: 120px;
+        }
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "lumarust-ui"
+version = "0.1.0"
+edition = "2021"
+description = "LumaRust Slint flyout UI (Fluent-стиль, Windows 11)"
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+anyhow.workspace = true
+slint = "1"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+slint-build = "1"

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LumaRust — UI-прототип</title>
+<meta name="claude:search" content="Интерактивный макет утилиты LumaRust для управления яркостью мониторов в Windows 11: flyout из трея, окно настроек, тёмная и светлая темы, таблица дизайн-токенов для Slint.">
+<style>
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);color-scheme:light;
+--page:#e8ebf0;--mica:rgba(243,243,243,.88);--solid:#f3f3f3;--card:#fbfbfb;--stroke:rgba(0,0,0,.08);--text:#1b1b1b;--sub:#5f5f5f;--hover:rgba(0,0,0,.055);--accent:#005fb8;--on:#fff;--rail:#8a8a8a;--thumb:#fff;--night:#7a4fc0;--wall1:#b9d6f5;--wall2:#4d8fd6;--shadow:0 8px 32px rgba(0,0,0,.18)}
+:root[data-theme=dark]{color-scheme:dark;--page:#141416;--mica:rgba(40,40,42,.88);--solid:#202020;--card:#2d2d2f;--stroke:rgba(255,255,255,.09);--text:#fff;--sub:#c5c5c5;--hover:rgba(255,255,255,.07);--accent:#60cdff;--on:#003049;--rail:#9a9a9a;--thumb:#454545;--night:#b99aff;--wall1:#10224a;--wall2:#05070f;--shadow:0 8px 32px rgba(0,0,0,.45)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--text);font:14px/20px "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;padding:16px}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;border-radius:4px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.scroll{overflow-x:auto;max-width:1100px;margin:auto}
+#stage{position:relative;height:660px;min-width:392px;border-radius:8px;overflow:hidden;background:linear-gradient(150deg,var(--wall1),var(--wall2))}
+#theme{position:absolute;left:16px;top:16px;display:flex;gap:4px;padding:4px;border-radius:8px;background:var(--mica);z-index:5}
+.seg button{padding:4px 12px}.seg button.sel{background:var(--accent);color:var(--on)}
+#bar{position:absolute;inset:auto 0 0;height:48px;background:var(--mica);border-top:1px solid var(--stroke);backdrop-filter:blur(30px);display:flex;justify-content:flex-end;align-items:center;gap:4px;padding:0 12px;font-size:12px;line-height:16px;text-align:right}
+.panel{position:absolute;background:var(--mica);backdrop-filter:blur(30px);border:1px solid var(--stroke);border-radius:12px;box-shadow:var(--shadow)}
+#fly{right:12px;bottom:60px;width:360px;z-index:2}
+header{display:flex;align-items:center;gap:4px;padding:12px 12px 8px 16px}
+header b{margin-right:auto;font-weight:600}
+.ic{width:32px;height:32px;font-size:16px;position:relative}
+.ic:hover,.pill:not(:disabled):hover{background:var(--hover)}
+.ic.sel{background:var(--accent);color:var(--on)}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;vertical-align:middle}
+[data-tip]{position:relative}
+[data-tip]:hover::after,[data-tip]:focus-visible::after{content:attr(data-tip);position:absolute;bottom:calc(100% + 8px);left:50%;translate:-50%;white-space:nowrap;background:var(--card);color:var(--text);border:1px solid var(--stroke);border-radius:4px;padding:4px 8px;font-size:12px;font-weight:400;z-index:9}
+header [data-tip]:hover::after,header [data-tip]:focus-visible::after{left:auto;right:0;translate:0}
+.mon{padding:8px 16px}
+.row{display:flex;align-items:center;gap:8px}
+.badge{font-size:11px;line-height:16px;font-weight:600;padding:0 4px;border:1px solid var(--accent);color:var(--accent);border-radius:4px;cursor:help}
+.val{margin-left:auto;font-variant-numeric:tabular-nums}
+.val.neg{color:var(--night)}
+input[type=range]{appearance:none;width:100%;height:32px;background:none;margin:0;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:var(--fill)}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:20px;height:20px;margin-top:-7px;border-radius:50%;background:var(--accent);border:5px solid var(--thumb);box-shadow:0 0 0 1px var(--stroke),0 1px 4px #0005;transition:border-width .1s}
+input[type=range]:hover::-webkit-slider-thumb{border-width:3px}
+input[type=range]:active::-webkit-slider-thumb{border-width:6px}
+input[type=range]::-moz-range-track{height:6px;border-radius:3px;background:var(--fill)}
+input[type=range]::-moz-range-thumb{width:10px;height:10px;border-radius:50%;background:var(--accent);border:5px solid var(--thumb)}
+.scale{position:relative;height:16px;margin-top:-4px;font-size:11px;line-height:16px;color:var(--sub)}
+.scale span{position:absolute}
+footer{display:flex;justify-content:space-between;border-top:1px solid var(--stroke);padding:8px 12px;margin-top:4px}
+.pill{border:1px solid var(--stroke);background:var(--card);border-radius:16px;padding:4px 12px}
+.pill.sel{background:var(--night);color:var(--solid)}
+.pill:disabled{opacity:.4;cursor:default}
+#set{left:16px;bottom:60px;width:520px;height:420px;background:var(--solid);display:flex;flex-direction:column;overflow:hidden;z-index:3}
+#set[hidden]{display:none}
+.title{display:flex;justify-content:space-between;align-items:center;padding:4px 4px 4px 16px;font-size:12px}
+.body{display:flex;flex:1;min-height:0}
+nav{width:136px;padding:8px;display:flex;flex-direction:column;gap:4px}
+nav button{text-align:left;padding:8px 12px;position:relative}
+nav button.sel{background:var(--hover)}
+nav button.sel::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--accent)}
+main{flex:1;overflow:auto;padding:0 16px 16px 8px}
+h2{font-size:20px;line-height:28px;margin:0 0 8px;font-weight:600}
+.card{background:var(--card);border:1px solid var(--stroke);border-radius:8px;padding:8px 12px;margin-bottom:8px}
+.card .row{justify-content:space-between;min-height:32px}
+select,input[type=text],.key{background:var(--card);border:1px solid var(--stroke);border-radius:4px;padding:4px 8px}
+select{max-width:220px}
+.sw{appearance:none;width:40px;height:20px;border-radius:10px;border:1px solid var(--rail);margin:0;cursor:pointer;flex:none;background:radial-gradient(circle at 10px 50%,var(--rail) 6px,transparent 7px)}
+.sw:checked{border-color:var(--accent);background:radial-gradient(circle at 28px 50%,var(--on) 6px,transparent 7px) var(--accent)}
+.key{min-width:168px;font-size:12px}
+.muted{color:var(--sub);font-size:12px;line-height:16px}
+#toast{position:absolute;left:50%;top:72px;translate:-50%;white-space:nowrap}
+#toast:empty{display:none}
+#toast{background:var(--card);border-radius:8px;padding:8px 12px;border:1px solid var(--stroke)}
+section{max-width:1100px;margin:24px auto;overflow-x:auto}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:4px 8px;border-bottom:1px solid var(--stroke)}
+@media(max-width:940px){#set{left:8px}}
+</style>
+</head>
+<body>
+<div class="scroll"><div id="stage">
+ <div id="theme" class="seg"><button data-t="dark">Dark</button><button data-t="light">Light</button></div>
+ <div id="toast" role="status"></div>
+ <div id="set" class="panel" role="dialog" aria-label="Настройки">
+  <div class="title">LumaRust — Settings<button class="ic" id="close" aria-label="Закрыть">✕</button></div>
+  <div class="body"><nav></nav><main></main></div>
+ </div>
+ <div id="fly" class="panel">
+  <header><b>LumaRust</b>
+   <button class="ic" id="link" data-tip="Link all displays" aria-label="Link all displays"><svg viewBox="0 0 16 16"><path d="M6 5H4.5a3 3 0 000 6H6M10 5h1.5a3 3 0 010 6H10M5.5 8h5"/></svg></button>
+   <button class="ic" id="scan" data-tip="Rescan displays" aria-label="Rescan displays"><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 11-1.5-3.5M12 2v3H9"/></svg></button>
+   <button class="ic" id="gear" data-tip="Settings" aria-label="Settings">⚙</button>
+  </header>
+  <div id="list"></div>
+  <footer><button class="pill" id="night">☾ Night / Sub-Zero</button><button class="pill" id="reset">Reset</button></footer>
+ </div>
+ <div id="bar"><button class="ic" id="tray" data-tip="LumaRust" aria-label="LumaRust в трее"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.5 1.5M11.5 11.5L13 13M13 3l-1.5 1.5M4.5 11.5L3 13"/></svg></button><div>14:32<br>27.12.2026</div></div>
+</div></div>
+<section id="tokens"><h2>Дизайн-токены для Slint</h2><table></table>
+<p class="muted">В Slint: бегунок — два Rectangle с border-radius, дорожка — два-три Rectangle. Acrylic и Mica не рисуются силами Slint: включайте системный backdrop через DWM (DWMWA_SYSTEMBACKDROP_TYPE) или крейт window-vibrancy. Overlay скрывается со скриншотов через SetWindowDisplayAffinity (WDA_EXCLUDEFROMCAPTURE). Windows ограничивает диапазон Gamma LUT, поэтому для глубокого затемнения надёжнее Overlay. Встроенные экраны ноутбуков обычно управляются через WMI, а не DDC/CI.</p></section>
+<script>
+const $=s=>document.querySelector(s),root=document.documentElement;
+const mons=[{name:'Dell U2723QE',v:75,sz:false},{name:'Built-in Display',v:-20,sz:true},{name:'LG Ultrawide (USB-C)',v:45,sz:false,sw:true}].map(m=>({...m,mode:'Overlay',hide:false}));
+let linked=false,tab='General',saved=null;
+const opt={'Автозапуск с Windows':true,'Связывать мониторы по умолчанию':false};
+let pref='System';const mq=matchMedia('(prefers-color-scheme: dark)');
+function theme(t){pref=t;const d=t==='System'?(mq.matches?'dark':'light'):t.toLowerCase();root.dataset.theme=d;document.querySelectorAll('[data-t]').forEach(b=>b.classList.toggle('sel',b.dataset.t===d))}
+const min=m=>m.sz?-50:0,clamp=(v,m)=>Math.max(min(m),Math.min(100,v));
+function paint(){mons.forEach((m,i)=>{const el=$('#m'+i);if(!el)return;const s=el.querySelector('input'),o=el.querySelector('.val');s.value=m.v;o.textContent=(m.v<0?'☾ ':'')+m.v+'%';o.classList.toggle('neg',m.v<0);
+ const p=v=>`calc(${(v-min(m))/(100-min(m))*100}% + ${10-20*(v-min(m))/(100-min(m))}px)`;
+ let f;if(m.sz){const z=p(0),t=p(m.v),gap=`var(--solid) ${z} calc(${z} + 2px)`;
+  f=m.v<0?`linear-gradient(90deg,color-mix(in srgb,var(--night) 30%,transparent) ${t},var(--night) ${t} ${z},${gap},var(--rail) calc(${z} + 2px))`
+  :`linear-gradient(90deg,color-mix(in srgb,var(--night) 45%,transparent) ${z},${gap},var(--accent) calc(${z} + 2px) ${t},var(--rail) ${t})`}
+ else f=`linear-gradient(90deg,var(--accent) ${p(m.v)},var(--rail) ${p(m.v)})`;
+ s.style.setProperty('--fill',f)});
+ const dim=mons.some(m=>m.v<0||(m.sw&&m.v<100));$('#reset').disabled=!dim;
+ $('#night').classList.toggle('sel',mons.some(m=>m.v<0));$('#link').classList.toggle('sel',linked);$('#link').setAttribute('aria-pressed',linked)}
+function list(){const L=$('#list');L.innerHTML='';mons.forEach((m,i)=>{if(m.hide)return;const d=document.createElement('div');d.className='mon';d.id='m'+i;
+ d.innerHTML=`<div class="row"><span class="nm"></span>${m.sw?'<span class="badge" tabindex="0" data-tip="Software Dimming Overlay">SW</span>':''}<span class="val"></span></div><input type="range" min="${min(m)}" max="100">${m.sz?'<div class="scale"><span>Sub-Zero</span><span style="left:calc(33.3% + 4px)">0%</span><span style="right:0">100%</span></div>':''}`;
+ d.querySelector('.nm').textContent=m.name;const s=d.querySelector('input');s.setAttribute('aria-label',m.name);
+ s.oninput=()=>{const v=+s.value;(linked?mons:[m]).forEach(x=>x.v=clamp(v,x));paint()};L.append(d)});
+ if(!L.children.length)L.innerHTML='<div class="mon muted">Все дисплеи скрыты. Включите их в Settings → Monitors.</div>';paint()}
+const sw=(label,on,attr)=>`<label class="row"><span>${label}</span><input type="checkbox" class="sw" ${attr} ${on?'checked':''}></label>`;
+function settings(){$('nav').innerHTML=['General','Monitors','Hotkeys'].map(t=>`<button class="${t===tab?'sel':''}" data-tab="${t}">${t}</button>`).join('');
+ let h=`<h2>${tab}</h2>`;
+ if(tab==='General')h+=Object.keys(opt).map(k=>`<div class="card">${sw(k,opt[k],`data-o="${k}"`)}</div>`).join('')+`<div class="card row"><span>Тема</span><select id="th">${['System','Dark','Light'].map(t=>`<option ${t===pref?'selected':''}>${t}</option>`).join('')}</select></div>`;
+ if(tab==='Monitors')h+=mons.map((m,i)=>`<div class="card" data-i="${i}"><div class="row"><input type="text" data-f="name" aria-label="Имя монитора" style="flex:1"></div>${sw('Скрыть из flyout',m.hide,'data-f="hide"')}${sw('Sub-Zero',m.sz,'data-f="sz"')}<div class="row"><span>Затемнение</span><select data-f="mode"><option value="Overlay" ${m.mode==='Overlay'?'selected':''}>Overlay — скрыто со скриншотов</option><option ${m.mode==='Gamma LUT'?'selected':''}>Gamma LUT</option></select></div></div>`).join('');
+ if(tab==='Hotkeys')h+=[['Увеличить яркость','Ctrl + Alt + ↑'],['Уменьшить яркость','Ctrl + Alt + ↓'],['Аварийный сброс затемнения','Ctrl + Alt + Shift + 0']].map(([n,k])=>`<div class="card row"><span>${n}</span><button class="key" aria-label="${n}">${keys[n]||k}</button></div>`).join('')+'<p class="muted">Нажмите на поле, затем новое сочетание. Esc отменяет.</p>';
+ $('main').innerHTML=h;document.querySelectorAll('[data-f=name]').forEach((e,i)=>e.value=mons[i].name)}
+const keys={};
+$('nav').onclick=e=>{if(e.target.dataset.tab){tab=e.target.dataset.tab;settings()}};
+$('main').onchange=e=>{const t=e.target,c=t.closest('[data-i]');
+ if(t.id==='th')theme(t.value);
+ if(t.dataset.o){opt[t.dataset.o]=t.checked;if(t.dataset.o.startsWith('Связ')){linked=t.checked;paint()}}
+ if(c){const m=mons[c.dataset.i],f=t.dataset.f;m[f]=t.type==='checkbox'?t.checked:(t.value.trim()||m[f]);m.v=clamp(m.v,m);list()}};
+$('main').onclick=e=>{const b=e.target.closest('.key');if(!b)return;const n=b.getAttribute('aria-label'),old=b.textContent;b.textContent='Нажмите сочетание…';
+ b.onkeydown=k=>{k.preventDefault();k.stopPropagation();if(['Control','Alt','Shift','Meta'].includes(k.key))return;
+  if(k.key!=='Escape'){const key=k.code.startsWith('Digit')?k.code.slice(5):k.code.replace('Key','').replace('Arrow','');keys[n]=[k.ctrlKey&&'Ctrl',k.altKey&&'Alt',k.shiftKey&&'Shift',k.metaKey&&'Win',key].filter(Boolean).join(' + ')}
+  b.textContent=keys[n]||old;b.onkeydown=null};b.onblur=()=>{b.textContent=keys[n]||old;b.onkeydown=null}};
+let tt;function toast(s){$('#toast').textContent=s;clearTimeout(tt);tt=setTimeout(()=>$('#toast').textContent='',2000)}
+function reset(){mons.forEach(m=>{if(m.v<0)m.v=0;if(m.sw)m.v=100});saved=null;paint();toast('Программное затемнение сброшено')}
+$('#reset').onclick=reset;
+$('#night').onclick=()=>{if(mons.some(m=>m.v<0)){mons.forEach((m,i)=>{if(m.v<0)m.v=saved?saved[i]:0});saved=null}else if(mons.some(m=>m.sz)){saved=mons.map(m=>m.v);mons.forEach(m=>{if(m.sz)m.v=-20})}else toast('Включите Sub-Zero в настройках');paint()};
+$('#link').onclick=()=>{linked=!linked;if(linked){const v=mons[0].v;mons.forEach(m=>m.v=clamp(v,m))}paint()};
+$('#scan').onclick=e=>{e.currentTarget.animate({rotate:['0deg','360deg']},600);toast('Найдено дисплеев: 3')};
+$('#gear').onclick=()=>$('#set').hidden=!$('#set').hidden;
+$('#close').onclick=()=>$('#set').hidden=true;
+$('#tray').onclick=()=>$('#fly').hidden=!$('#fly').hidden;
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{theme(b.dataset.t==='dark'?'Dark':'Light');settings()});
+addEventListener('keydown',e=>{if(e.ctrlKey&&e.altKey&&e.shiftKey&&e.code==='Digit0'){e.preventDefault();reset()}});
+$('table').innerHTML='<tr><th>Токен</th><th>Dark</th><th>Light</th></tr>'+`surface-flyout|#28282A 88%|#F3F3F3 88%
+surface-window|#202020|#F3F3F3
+surface-card|#2D2D2F|#FBFBFB
+stroke|#FFFFFF 9%|#000000 8%
+hover|#FFFFFF 7%|#000000 5.5%
+text-primary|#FFFFFF|#1B1B1B
+text-secondary|#C5C5C5|#5F5F5F
+accent|#60CDFF|#005FB8
+on-accent|#003049|#FFFFFF
+night|#B99AFF|#7A4FC0
+track|#9A9A9A|#8A8A8A
+thumb-ring|#454545|#FFFFFF
+shadow (y 8, blur 32)|#000000 45%|#000000 18%
+font: caption / body / title|11–12 / 14 / 20 px
+line-height|16 / 20 / 28 px
+font-weight|400 / 600
+spacing|4, 8, 12, 16 px
+radius: control / card / window|4 / 8 / 12 px
+radius: pill / track|16 / 3 px
+flyout width / edge gap|360 / 12 px
+settings window / nav|520×420 / 136 px
+taskbar / icon-button|48 / 32 px
+slider: hit / track / thumb|32 / 6 / 20 px
+thumb ring: rest / hover / pressed|5 / 3 / 6 px
+Sub-Zero range / zero gap|-50…0 % / 2 px`.split('\n').map(r=>{const[a,b,c]=r.split('|');return`<tr><td>${a}</td>`+(c?`<td>${b}</td><td>${c}</td>`:`<td colspan="2">${b}</td>`)+'</tr>'}).join('');
+theme('System');mq.onchange=()=>theme(pref);
+if(innerWidth<940)$('#set').hidden=true;
+list();settings();
+</script>
+</body>
+</html>

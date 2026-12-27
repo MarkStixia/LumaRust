@@ -1,0 +1,20 @@
+import { Slider } from "std-widgets.slint";
+
+// Ползнок яркости. Скаффолд: встроенный Slider (drag + click из коробки).
+// Кастомный Fluent-слайдер с thumb-ring анимацией и Sub-Zero зоной — Этап 6.
+export component BrightnessSlider {
+    in property <float> value: 0;
+    in property <bool> sub-zero: false;
+    callback changed(float);
+
+    height: 28px;
+
+    Slider {
+        value: root.value;
+        minimum: root.sub-zero ? -50 : 0;
+        maximum: 100;
+        changed(v) => {
+            root.changed(v);
+        }
+    }
+}
