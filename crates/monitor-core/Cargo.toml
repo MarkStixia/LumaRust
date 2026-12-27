@@ -1,0 +1,12 @@
+[package]
+name = "monitor-core"
+version = "0.1.0"
+edition = "2021"
+description = "Monitor discovery and brightness control core (DDC/CI, WMI, SDR white level) for twinkle-rs"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
