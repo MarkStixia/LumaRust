@@ -197,15 +197,81 @@ fn request_from_cli(cli: &Cli) -> anyhow::Result<Option<Request>> {
 }
 
 /// Консольный режим: один запрос к работающему демону и печать ответа.
+/// Если демон не запущен (пайп/сокет недоступен) — на Windows прямой опрос
+/// WindowsBackend без демона, иначе понятная ошибка с именем недоступного пайпа.
 fn run_cli(req: Request) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    match rt.block_on(ipc::request(&req)) {
+        Ok(resp) => print_cli_response(req, resp),
+        Err(e) => {
+            #[cfg(target_os = "windows")]
+            {
+                tracing::warn!(
+                    error = %e,
+                    "daemon unreachable; querying backend directly (no daemon running)"
+                );
+                run_cli_direct(req)
+            }
+            #[cfg(not(target_os = "windows"))]
+            Err(e.context("IPC unavailable (is lumarust-daemon running?)"))
+        }
+    }
+}
+
+/// Печать ответа демона в консоль.
+fn print_cli_response(req: Request, resp: Response) -> anyhow::Result<()> {
+    match (req, resp) {
+        (Request::Ping, Response::Pong) => println!("pong"),
+        (Request::List, Response::Monitors { monitors }) => {
+            if monitors.is_empty() {
+                println!("no monitors");
+                return Ok(());
+            }
+            println!("{:<44} {:<16} {:>5}", "ID", "BACKEND", "BRIGHT");
+            for m in &monitors {
+                println!(
+                    "{:<44} {:<16} {:>4}%",
+                    m.id.0,
+                    format!("{:?}", m.backend_kind).to_lowercase(),
+                    m.current_brightness
+                );
+            }
+        }
+        (Request::Get { .. }, Response::Brightness { value }) => println!("{value}"),
+        (Request::VcpGet { .. }, Response::Vcp { code, value }) => {
+            println!("VCP {code:#04x} = {value}")
+        }
+        (
+            Request::Set { .. }
+            | Request::Offset { .. }
+            | Request::VcpSet { .. }
+            | Request::Panel { .. }
+            | Request::ResetSoftware,
+            Response::Ok,
+        ) => println!("ok"),
+        (_, Response::Err { message }) => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("unexpected response from daemon"),
+    }
+    Ok(())
+}
+
+/// Прямой опрос WindowsBackend без демона (CLI-фолбэк, когда пайп недоступен).
+#[cfg(target_os = "windows")]
+fn run_cli_direct(req: Request) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let backend = Arc::new(monitor_core::WindowsBackend::new());
     rt.block_on(async {
-        let resp = ipc::request(&req).await?;
-        match (req, resp) {
-            (Request::Ping, Response::Pong) => println!("pong"),
-            (Request::List, Response::Monitors { monitors }) => {
+        match req {
+            Request::Ping => println!("pong (direct, no daemon)"),
+            Request::List => {
+                let monitors = backend.list_monitors().await?;
                 if monitors.is_empty() {
                     println!("no monitors");
                     return Ok::<(), anyhow::Error>(());
@@ -220,23 +286,83 @@ fn run_cli(req: Request) -> anyhow::Result<()> {
                     );
                 }
             }
-            (Request::Get { .. }, Response::Brightness { value }) => println!("{value}"),
-            (Request::VcpGet { .. }, Response::Vcp { code, value }) => {
-                println!("VCP {code:#04x} = {value}")
+            Request::Get { id } => {
+                let value = backend.get_brightness(&MonitorId::new(id)).await?;
+                println!("{value}");
             }
-            (
-                Request::Set { .. }
-                | Request::Offset { .. }
-                | Request::VcpSet { .. }
-                | Request::Panel { .. }
-                | Request::ResetSoftware,
-                Response::Ok,
-            ) => println!("ok"),
-            (_, Response::Err { message }) => anyhow::bail!("{message}"),
-            _ => anyhow::bail!("unexpected response from daemon"),
+            Request::Set { id, value } => {
+                backend.set_brightness(&MonitorId::new(id), value).await?;
+                println!("ok");
+            }
+            Request::Offset { id, delta } => {
+                let mid = MonitorId::new(id);
+                let cur = backend.get_brightness(&mid).await?;
+                let next = (i16::from(cur) + delta).clamp(0, 100) as u8;
+                backend.set_brightness(&mid, next).await?;
+                println!("ok");
+            }
+            Request::VcpGet { id, code } => {
+                let value = backend.get_vcp(&MonitorId::new(id), code).await?;
+                println!("VCP {code:#04x} = {value}");
+            }
+            Request::VcpSet { id, code, value } => {
+                backend.set_vcp(&MonitorId::new(id), code, value).await?;
+                println!("ok");
+            }
+            Request::Panel { value } => {
+                // Встроенная панель — первый WMI-монитор (как в daemon IPC).
+                let monitors = backend.list_monitors().await?;
+                match monitors
+                    .iter()
+                    .find(|m| m.connection == ConnectionType::Wmi)
+                {
+                    Some(m) => {
+                        backend.set_brightness(&m.id, value).await?;
+                        println!("ok");
+                    }
+                    None => println!("no internal (WMI) panel found"),
+                }
+            }
+            Request::ResetSoftware => {
+                backend.reset_software();
+                println!("ok");
+            }
         }
-        Ok(())
+        Ok::<(), anyhow::Error>(())
     })
+}
+
+/// Присоединить консоль родителя (PowerShell/cmd), чтобы println!/eprintln! GUI-режима
+/// (windows_subsystem) печатались в терминал, а не в никуда.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: AttachConsole/CreateFileW/SetStdHandle — стандартные console-вызовы.
+    unsafe {
+        // BOOL; false если у родителя нет консоли (запуск двойным кликом) — не ошибка.
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        // Переоткрыть stdout/stderr против присоединённой консоли: GUI-subsystem
+        // стартует с detached stdio, иначе вывод не попадёт в терминал.
+        let out = CreateFileW(
+            windows::core::w!("CONOUT$"),
+            GENERIC_WRITE.0,
+            FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        );
+        if let Ok(out) = out {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, out);
+        }
+    }
 }
 
 fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &Config) {
@@ -341,6 +467,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         }
     };
     let cfg = Arc::new(Mutex::new(cfg));
+    tracing::info!("config loaded");
 
     let (backend, concrete_backend) = select_backend(&cfg, cli.mock);
     #[cfg(not(target_os = "windows"))]
@@ -369,6 +496,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let flyout = Flyout::new()?;
     let settings = Settings::new()?;
+    tracing::info!("slint windows created");
 
     let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -898,34 +1026,44 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
             let _ = slint::quit_event_loop();
         });
-        monitor_core::windows::tray::spawn(
+        let _tray_handle = monitor_core::windows::tray::spawn(
             backend.clone(),
             handle_tray,
             on_toggle,
             on_change_tray,
             on_exit,
         );
-        tracing::info!("tray icon + global hotkeys started");
+        tracing::info!("tray created + global hotkeys started");
     }
 
-    // Panic hook: восстановить gamma LUT и скрыть оверлеи при панике.
+    // Panic hook: восстановить gamma LUT, скрыть оверлеи и записать панику в лог.
     let panic_backend = backend.clone();
-    std::panic::set_hook(Box::new(move |_| {
+    std::panic::set_hook(Box::new(move |info| {
         panic_backend.reset_software();
+        write_panic_to_log(info);
     }));
 
-    // Windows: старт скрытым в трей (клик по иконке переключает flyout); --mock — превью с окном.
+    // Windows: сразу показываем Flyout у панели задач для визуальной проверки UI;
+    // клик по иконке трея переключает его. --mock — превью с окном.
     #[cfg(target_os = "windows")]
-    if !cli.mock {
-        tracing::info!("starting hidden in tray");
-    }
-    #[cfg(target_os = "windows")]
-    if cli.mock {
-        flyout.show()?;
+    {
+        let win = flyout.window();
+        let scale = win.scale_factor();
+        let size = win.size();
+        let w = (size.width as f32 / scale) as i32;
+        let h = (size.height as f32 / scale) as i32;
+        if let Some((x, y)) = win_native::flyout_position_near_taskbar(scale, w, h) {
+            let _ = win.set_position(slint::WindowPosition::Logical(slint::LogicalPosition::new(
+                x as f32, y as f32,
+            )));
+        }
+        win.show()?;
+        tracing::info!("flyout shown near taskbar on startup");
     }
     #[cfg(not(target_os = "windows"))]
     flyout.show()?;
 
+    tracing::info!("entering event loop");
     slint::run_event_loop()?;
 
     // Грациф-завершение: остановить задачи воркера.
@@ -933,17 +1071,88 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+/// Путь к файлу лога: %LOCALAPPDATA%\LumaRust\lumarust.log (иначе — temp).
+fn log_file_path() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("LumaRust")
+            .join("lumarust.log");
+    }
+    std::env::temp_dir().join("lumarust.log")
+}
 
+/// Инициализация логирования: файл %LOCALAPPDATA%\LumaRust\lumarust.log (+ stderr).
+/// Вызывается в самом начале main(), до парсинга аргументов и до всякой инициализации.
+fn init_logging() {
+    let log_path = log_file_path();
+    if let Some(parent) = log_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("failed to create log dir {}: {e}", parent.display());
+        }
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_ansi(false)
+                .init();
+        }
+        Err(e) => {
+            eprintln!(
+                "failed to open log file {}: {e}; logging to stderr only",
+                log_path.display()
+            );
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
+    }
+    tracing::info!(log = %log_path.display(), "logging initialised");
+}
+
+/// Записать панику (payload + backtrace) в файл лога и stderr.
+fn write_panic_to_log(info: &std::panic::PanicHookInfo<'_>) {
+    let payload = info.payload();
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        format!("{payload:?}")
+    };
+    let backtrace = std::backtrace::Backtrace::capture();
+    let text = format!("[panic] {msg}\n{backtrace}\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path())
+    {
+        use std::io::Write;
+        let _ = f.write_all(text.as_bytes());
+    }
+    eprintln!("{text}");
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| write_panic_to_log(info)));
+}
+
+fn main() -> anyhow::Result<()> {
+    init_logging();
+    install_panic_hook();
+
+    tracing::info!("main start");
     let cli = Cli::parse();
+    tracing::info!("args parsed");
     if let Some(req) = request_from_cli(&cli)? {
         // Консольный режим: Slint UI не запускаем.
+        tracing::info!("cli mode: dispatching request");
         return run_cli(req);
     }
     run_gui(&cli)

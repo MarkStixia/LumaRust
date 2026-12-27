@@ -110,8 +110,15 @@ impl OverlayManager {
                 run_overlay_thread(cmd_rx, hwnd_tx);
             }
         });
-        // Поток отправляет hidden_hwnd как isize после инициализации; при сбое — null HWND.
-        let hidden = SyncHwnd(HWND(hwnd_rx.recv().unwrap_or(0) as *mut std::ffi::c_void));
+        // Поток отправляет hidden_hwnd как isize после инициализации. Если поток завис
+        // или упал — не блокируем вызывающий поток навсегда: таймаут 3с, оверлеи отключаются.
+        let hidden_raw = hwnd_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap_or(0);
+        let hidden = SyncHwnd(HWND(hidden_raw as *mut std::ffi::c_void));
+        if hidden_raw == 0 {
+            tracing::warn!("overlay thread did not initialise within 3s; overlays disabled");
+        }
         Self {
             cmd_tx,
             hidden,
@@ -200,6 +207,20 @@ fn runtime() -> MutexGuard<'static, Runtime> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Кратковременно заблокировать RUNTIME и выполнить `f`. Lock освобождается до
+/// любых реентерабельных Win32-вызовов: `CreateWindowExW`/`ShowWindow`/`SetWindowPos`
+/// синхронно шлют сообщения в `overlay_wndproc`, который снова берёт этот же мьютекс
+/// (не-реентерабельный) — удержание lock через них вечно блокирует поток.
+unsafe fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
+    let mut guard = runtime();
+    f(&mut guard)
+}
+
+/// HWND оверлея по id: краткая блокировка, HWND копируется, lock освобождается.
+unsafe fn overlay_hwnd(id: &MonitorId) -> Option<HWND> {
+    with_runtime(|rt| rt.overlays.get(id).map(|w| w.hwnd.0))
+}
+
 /// Главный цикл выделенного потока: регистрация класса, скрытое message-window,
 /// оверлеи для всех мониторов, message loop, очистка.
 unsafe fn run_overlay_thread(cmd_rx: mpsc::Receiver<OverlayCmd>, hwnd_tx: mpsc::Sender<isize>) {
@@ -262,7 +283,7 @@ unsafe fn run_overlay_thread(cmd_rx: mpsc::Receiver<OverlayCmd>, hwnd_tx: mpsc::
     }));
 
     // Создать оверлей для каждого монитора (изначально скрыт, alpha 0).
-    create_overlays(&mut runtime(), hinstance);
+    create_overlays(hinstance);
 
     let _ = hwnd_tx.send(hidden.0 as isize);
 
@@ -293,78 +314,84 @@ unsafe extern "system" fn overlay_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: RUNTIME инициализирован до message loop; wndproc вызывается на выделенном потоке.
-    if let Some(rt) = RUNTIME.get() {
-        let mut rt = rt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match msg {
-            WM_APP_CMD => apply_commands(&mut rt),
-            // Пересчёт rect оверлеев при смене конфигурации дисплеев / DPI.
-            WM_DISPLAYCHANGE | WM_POWERBROADCAST => recompute_all(&mut rt),
-            // Аварийный сброс по глобальному hotkey Ctrl+Alt+Shift+0.
-            WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => reset_overlays(&mut rt),
-            WM_ENDSESSION => {
-                // Сессия завершается: корректно выходим из message loop.
-                PostQuitMessage(0);
-            }
-            _ => {}
+    // RUNTIME-lock НЕ удерживается через Win32-вызовы: CreateWindowExW/ShowWindow/
+    // SetWindowPos синхронно реентерятся в этот wndproc (WM_CREATE/WM_SHOWWINDOW/
+    // WM_WINDOWPOSCHANGING), и повторный lock того же мьютекса навсегда бы заблокировал
+    // поток. Каждый хелпер берёт lock только на время мутации состояния.
+    match msg {
+        WM_APP_CMD => drain_commands(),
+        WM_DISPLAYCHANGE | WM_POWERBROADCAST => recompute_all(),
+        WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => reset_overlays(),
+        WM_ENDSESSION => {
+            // Сессия завершается: корректно выходим из message loop.
+            PostQuitMessage(0);
         }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Обработать накопленные команды (вызывается по WM_APP_CMD).
-unsafe fn apply_commands(rt: &mut Runtime) {
-    while let Ok(cmd) = rt.cmd_rx.try_recv() {
-        match cmd {
-            OverlayCmd::SetBrightness { id, brightness } => {
-                if let Some(win) = rt.overlays.get(&id) {
-                    let alpha = alpha_for_brightness(brightness);
-                    let _ = SetLayeredWindowAttributes(win.hwnd.0, COLORREF(0), alpha, LWA_ALPHA);
-                    if brightness >= 100 {
-                        let _ = ShowWindow(win.hwnd.0, SW_HIDE);
-                    } else {
-                        let _ = ShowWindow(win.hwnd.0, SW_SHOW);
-                    }
-                }
-            }
-            OverlayCmd::SetAlpha { id, alpha } => {
-                if let Some(win) = rt.overlays.get(&id) {
-                    let _ = SetLayeredWindowAttributes(
-                        win.hwnd.0,
-                        COLORREF(0),
-                        alpha.min(MAX_ALPHA),
-                        LWA_ALPHA,
-                    );
-                }
-            }
-            OverlayCmd::Show { id } => {
-                if let Some(win) = rt.overlays.get(&id) {
-                    let _ = ShowWindow(win.hwnd.0, SW_SHOW);
-                }
-            }
-            OverlayCmd::Hide { id } => {
-                if let Some(win) = rt.overlays.get(&id) {
-                    let _ = ShowWindow(win.hwnd.0, SW_HIDE);
-                }
-            }
-            OverlayCmd::Recompute => recompute_all(rt),
-            OverlayCmd::Shutdown => PostQuitMessage(0),
-            OverlayCmd::ResetAll => reset_overlays(rt),
+/// Слить накопленные команды (краткий lock на drain) и обработать их без удержания
+/// lock через реентерабельные Win32-вызовы.
+unsafe fn drain_commands() {
+    let cmds: Vec<OverlayCmd> = with_runtime(|rt| {
+        let mut v = Vec::new();
+        while let Ok(cmd) = rt.cmd_rx.try_recv() {
+            v.push(cmd);
         }
+        v
+    });
+    for cmd in cmds {
+        apply_command(cmd);
+    }
+}
+
+unsafe fn apply_command(cmd: OverlayCmd) {
+    match cmd {
+        OverlayCmd::SetBrightness { id, brightness } => {
+            let alpha = alpha_for_brightness(brightness);
+            if let Some(hwnd) = overlay_hwnd(&id) {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, if brightness >= 100 { SW_HIDE } else { SW_SHOW });
+            }
+        }
+        OverlayCmd::SetAlpha { id, alpha } => {
+            if let Some(hwnd) = overlay_hwnd(&id) {
+                let _ =
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha.min(MAX_ALPHA), LWA_ALPHA);
+            }
+        }
+        OverlayCmd::Show { id } => {
+            if let Some(hwnd) = overlay_hwnd(&id) {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+        }
+        OverlayCmd::Hide { id } => {
+            if let Some(hwnd) = overlay_hwnd(&id) {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        OverlayCmd::Recompute => recompute_all(),
+        OverlayCmd::Shutdown => PostQuitMessage(0),
+        OverlayCmd::ResetAll => reset_overlays(),
     }
 }
 
 /// Скрыть все оверлеи и обнулить alpha (аварийный сброс: hotkey / ResetAll).
-unsafe fn reset_overlays(rt: &mut Runtime) {
-    for win in rt.overlays.values() {
-        let _ = SetLayeredWindowAttributes(win.hwnd.0, COLORREF(0), 0, LWA_ALPHA);
-        let _ = ShowWindow(win.hwnd.0, SW_HIDE);
+unsafe fn reset_overlays() {
+    let hwnds: Vec<HWND> = with_runtime(|rt| rt.overlays.values().map(|w| w.hwnd.0).collect());
+    for hwnd in hwnds {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
 /// Создать оверлейные окна для всех мониторов (по HMONITOR -> rcMonitor + szDevice).
-unsafe fn create_overlays(rt: &mut Runtime, hinstance: windows::Win32::Foundation::HINSTANCE) {
+/// CreateWindowExW синхронно шлёт WM_CREATE в overlay_wndproc, поэтому RUNTIME-lock
+/// НЕ удерживается во время создания окон; вставка в карту — одной краткой блокировкой.
+unsafe fn create_overlays(hinstance: windows::Win32::Foundation::HINSTANCE) {
     let handles = super::display::enumerate_monitor_handles();
+    let mut created: Vec<(MonitorId, OverlayWin)> = Vec::new();
     for hmonitor in handles {
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -398,19 +425,25 @@ unsafe fn create_overlays(rt: &mut Runtime, hinstance: windows::Win32::Foundatio
             }
             // Начальное состояние: скрыт (яркость 100%).
             let _ = ShowWindow(hwnd, SW_HIDE);
-            rt.overlays.insert(
+            created.push((
                 id,
                 OverlayWin {
                     hwnd: SyncHwnd(hwnd),
                     rect: r,
                 },
-            );
+            ));
         }
     }
+    with_runtime(|rt| {
+        for (id, win) in created {
+            rt.overlays.insert(id, win);
+        }
+    });
 }
 
 /// Пересчитать rect всех оверлеев под текущую конфигурация дисплеев (WM_DISPLAYCHANGE).
-unsafe fn recompute_all(rt: &mut Runtime) {
+/// SetWindowPos реентерится в wndproc (WM_WINDOWPOSCHANGING), поэтому lock не удерживаем.
+unsafe fn recompute_all() {
     let handles = super::display::enumerate_monitor_handles();
     for hmonitor in handles {
         let mut mi = MONITORINFOEXW::default();
@@ -420,11 +453,16 @@ unsafe fn recompute_all(rt: &mut Runtime) {
         }
         let device = super::wide_to_string(&mi.szDevice);
         let id = overlay_id(&device);
-        if let Some(win) = rt.overlays.get_mut(&id) {
-            let r = mi.monitorInfo.rcMonitor;
-            win.rect = r;
+        let r = mi.monitorInfo.rcMonitor;
+        let hwnd = with_runtime(|rt| {
+            rt.overlays.get_mut(&id).map(|win| {
+                win.rect = r;
+                win.hwnd.0
+            })
+        });
+        if let Some(hwnd) = hwnd {
             let _ = SetWindowPos(
-                win.hwnd.0,
+                hwnd,
                 Some(HWND_TOPMOST),
                 r.left,
                 r.top,

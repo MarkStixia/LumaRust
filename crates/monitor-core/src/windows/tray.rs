@@ -80,6 +80,81 @@ fn fill_tip(dst: &mut [u16; 128], text: &str) {
     dst[text.encode_utf16().count().min(dst.len() - 1)] = 0;
 }
 
+/// Создать кастомную 32×32 tray-иконку (янтарный градиент с alpha) через
+/// CreateIconIndirect + CreateDIBSection. При сбое — фолбэк на IDI_APPLICATION.
+unsafe fn create_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, RGBQUAD,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    const SIZE: i32 = 32;
+
+    // 32-bit BGRA, top-down (biHeight < 0), alpha-премиль.
+    let mut pixels = vec![0u8; (SIZE as usize) * (SIZE as usize) * 4];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt() / 22.0;
+            let t = dist.clamp(0.0, 1.0);
+            // Янтарный центр -> тёмно-оранжевый край (accent LumaRust).
+            let r = (255.0 * (1.0 - t) + 150.0 * t) as u8;
+            let g = (200.0 * (1.0 - t) + 70.0 * t) as u8;
+            let b = (60.0 * (1.0 - t) + 20.0 * t) as u8;
+            let idx = ((y * SIZE + x) * 4) as usize;
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = r;
+            pixels[idx + 3] = 255;
+        }
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0, // BI_RGB
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD::default(); 1],
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbm_color = match CreateDIBSection(
+        None,
+        std::ptr::addr_of!(bmi),
+        DIB_RGB_COLORS,
+        std::ptr::addr_of_mut!(bits),
+        None,
+        0,
+    ) {
+        Ok(h) => h,
+        Err(_) => return LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+    };
+    if !bits.is_null() {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+    }
+    // 1-bit mask (all zero = opaque); для 32-bit иконок с alpha практически игнорируется.
+    let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, None);
+    let ii = ICONINFO {
+        fIcon: windows::core::BOOL::from(true),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    match CreateIconIndirect(std::ptr::addr_of!(ii)) {
+        Ok(icon) => icon,
+        Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+    }
+}
+
 /// Главный цикл потока: класс, скрытое окно, иконка трея, message loop.
 unsafe fn run_tray_thread(
     backend: Arc<dyn MonitorBackend>,
@@ -135,8 +210,8 @@ unsafe fn run_tray_thread(
         })
     });
 
-    // Иконка в трее: tooltip "LumaRust", колбэк на WM_APP+3.
-    let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+    // Иконка в трее: кастомная янтарная, tooltip "LumaRust", колбэк на WM_APP+3.
+    let icon = create_app_icon();
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
