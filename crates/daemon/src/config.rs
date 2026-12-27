@@ -21,6 +21,9 @@ pub struct Config {
     /// Пер-мониторные переопределения по id монитора.
     #[serde(default)]
     pub monitors: HashMap<String, MonitorConfig>,
+    /// Глобальные hotkey'ы (яркость +/-, аварийный сброс).
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -31,6 +34,40 @@ pub struct MonitorConfig {
     /// Использовать Gamma Ramp (`SetDeviceGammaRamp`) вместо оверлея (только SDR).
     #[serde(default)]
     pub gamma_ramp: bool,
+}
+
+/// Глобальные hotkey'ы. Формат строки: `"Ctrl+Alt+Shift+0"` (модификаторы через `+`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    /// Увеличить яркость всех мониторов.
+    #[serde(default = "default_increase")]
+    pub increase: String,
+    /// Уменьшить яркость всех мониторов.
+    #[serde(default = "default_decrease")]
+    pub decrease: String,
+    /// Аварийный сброс программного затемнения.
+    #[serde(default = "default_reset")]
+    pub reset: String,
+}
+
+fn default_increase() -> String {
+    "Ctrl+Alt+Up".to_owned()
+}
+fn default_decrease() -> String {
+    "Ctrl+Alt+Down".to_owned()
+}
+fn default_reset() -> String {
+    "Ctrl+Alt+Shift+0".to_owned()
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            increase: default_increase(),
+            decrease: default_decrease(),
+            reset: default_reset(),
+        }
+    }
 }
 
 /// Каталог конфига, платформозависимый.

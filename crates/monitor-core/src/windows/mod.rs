@@ -16,7 +16,9 @@ use crate::models::{BackendKind, BrightnessRange, ConnectionType, MonitorId, Mon
 mod ddc;
 mod display;
 mod gamma;
+pub mod hotkeys;
 mod overlay;
+pub mod tray;
 mod wmi;
 
 pub use gamma::GammaBackend;
@@ -128,6 +130,25 @@ fn split_id(id: &str) -> Option<(&str, &str)> {
 
 fn not_found(id: &str) -> BackendError {
     BackendError::NotFound(id.to_string())
+}
+
+/// Изменить яркость всех мониторов на `delta` (кламп 0..=100).
+/// Используется глобальными hotkey'ами и tray-меню.
+pub(crate) async fn adjust_all(backend: &Arc<dyn MonitorBackend>, delta: i8) {
+    let monitors = match backend.list_monitors().await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(%e, "adjust_all: list_monitors failed");
+            return;
+        }
+    };
+    for m in &monitors {
+        let cur = m.current_brightness as i8;
+        let next = (cur + delta).clamp(0, 100) as u8;
+        if let Err(e) = backend.set_brightness(&m.id, next).await {
+            tracing::warn!(%e, id = %m.id.0, "adjust_all: set_brightness failed");
+        }
+    }
 }
 
 /// Собрать список мониторов: DDC/CI + WMI, с дедупликацией встроенных панелей.

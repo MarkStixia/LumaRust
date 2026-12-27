@@ -44,6 +44,21 @@ async fn main() -> anyhow::Result<()> {
         panic_backend.reset_software();
     }));
 
+    // Tray + глобальные hotkey'ы (только Windows): отдельные Win32-потоки.
+    #[cfg(target_os = "windows")]
+    {
+        let handle = tokio::runtime::Handle::current();
+        monitor_core::windows::hotkeys::spawn(
+            backend.clone(),
+            handle.clone(),
+            &cfg.hotkeys.increase,
+            &cfg.hotkeys.decrease,
+            &cfg.hotkeys.reset,
+        );
+        monitor_core::windows::tray::spawn(backend.clone(), handle);
+        tracing::info!("tray icon + global hotkeys started");
+    }
+
     tracing::info!("lumarust daemon starting");
     tokio::select! {
         _ = ipc::run_server(backend.clone()) => {}
