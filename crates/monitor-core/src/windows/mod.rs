@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio::task;
 
 use crate::backend::{BackendError, MonitorBackend};
-use crate::models::{BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
+use crate::models::{BackendKind, BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
 
 mod ddc;
 mod display;
@@ -113,6 +113,7 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
             current_brightness: normalize(mon.current, max),
             supported_vcp_codes: vec![ddc::BRIGHTNESS_VCP, ddc::CONTRAST_VCP],
             needs_normalization: max != 100,
+            backend_kind: BackendKind::Hardware,
         });
     }
 
@@ -125,6 +126,7 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
             current_brightness: w.current_brightness,
             supported_vcp_codes: vec![],
             needs_normalization: false,
+            backend_kind: BackendKind::Hardware,
         });
     }
 
@@ -157,6 +159,7 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
             current_brightness: normalize(level, 1000),
             supported_vcp_codes: vec![],
             needs_normalization: true,
+            backend_kind: BackendKind::Hardware,
         });
     }
 

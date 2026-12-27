@@ -276,7 +276,7 @@ mod tests {
 
         let resp = request_unix(&path, &Request::List).await.unwrap();
         match resp {
-            Response::Monitors { monitors } => assert_eq!(monitors.len(), 3),
+            Response::Monitors { monitors } => assert_eq!(monitors.len(), 4),
             other => panic!("unexpected response: {other:?}"),
         }
 

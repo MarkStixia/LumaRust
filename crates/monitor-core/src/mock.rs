@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use tokio::time::sleep;
 
 use crate::backend::{BackendError, MonitorBackend};
-use crate::models::{BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
+use crate::models::{BackendKind, BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
 
 /// Искусственная задержка каждой операции бэкенда (как реальный DDC/CI ~40ms).
 const DEFAULT_DELAY: Duration = Duration::from_millis(40);
@@ -34,6 +34,8 @@ struct State {
     /// Сколько ближайших вызовов `set_brightness` завершится транзиентной ошибкой.
     transient_budget: usize,
     set_always_failing: bool,
+    /// Эмуляция программного оверлея: alpha (0..=217) по monitor id.
+    overlay_alpha: HashMap<MonitorId, u8>,
 }
 
 impl MockBackend {
@@ -46,6 +48,7 @@ impl MockBackend {
             current_brightness: 60,
             supported_vcp_codes: vec![],
             needs_normalization: false,
+            backend_kind: BackendKind::Hardware,
         };
         let dell = MonitorInfo {
             id: MonitorId::new(r"\\.\LCD0\DELL U2723QE (EDID 4C1D)"),
@@ -55,6 +58,7 @@ impl MockBackend {
             current_brightness: 75,
             supported_vcp_codes: vec![0x10, 0x12, 0x14, 0x60],
             needs_normalization: true,
+            backend_kind: BackendKind::Hardware,
         };
         let lg = MonitorInfo {
             id: MonitorId::new(r"\\.\LCD1\LG 27UN83A (EDID ACK)"),
@@ -64,11 +68,23 @@ impl MockBackend {
             current_brightness: 40,
             supported_vcp_codes: vec![0x10, 0x12, 0x14],
             needs_normalization: false,
+            backend_kind: BackendKind::Hardware,
+        };
+        // Монитор без аппаратного управления — эмуляция программного оверлея.
+        let overlay = MonitorInfo {
+            id: MonitorId::new(r"overlay|\\.\DISPLAY3\Virtual Secondary Display"),
+            name: "Virtual Secondary Display".to_owned(),
+            connection: ConnectionType::Overlay,
+            range: BrightnessRange { min: 0, max: 100 },
+            current_brightness: 50,
+            supported_vcp_codes: vec![],
+            needs_normalization: false,
+            backend_kind: BackendKind::SoftwareOverlay,
         };
 
         let mut brightness = HashMap::new();
         let mut vcp = HashMap::new();
-        for monitor in [&laptop, &dell, &lg] {
+        for monitor in [&laptop, &dell, &lg, &overlay] {
             brightness.insert(monitor.id.clone(), monitor.current_brightness);
             for &code in &monitor.supported_vcp_codes {
                 // 0x10 (яркость) стартует с текущего значения, остальные VCP — с 50.
@@ -84,7 +100,7 @@ impl MockBackend {
         Self {
             delay: DEFAULT_DELAY,
             state: Mutex::new(State {
-                monitors: vec![laptop, dell, lg],
+                monitors: vec![laptop, dell, lg, overlay],
                 brightness,
                 vcp,
                 ..Default::default()
@@ -125,6 +141,11 @@ impl MockBackend {
     /// Снимок всех попыток установки яркости, включая неудачные.
     pub fn set_attempts(&self) -> Vec<(MonitorId, u8)> {
         self.lock().set_attempts.clone()
+    }
+
+    /// Текущая alpha программного оверлея для монитора (эмуляция затемнения).
+    pub fn overlay_alpha(&self, id: &MonitorId) -> u8 {
+        self.lock().overlay_alpha.get(id).copied().unwrap_or(0)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -177,6 +198,17 @@ impl MonitorBackend for MockBackend {
 
         state.brightness.insert(id.clone(), value);
         state.set_history.push((id.clone(), value));
+
+        // Эмуляция программного оверлея: alpha = brightness, жёсткий кламп ≤ 217 (85%).
+        let is_overlay = state
+            .monitors
+            .iter()
+            .any(|m| m.id == *id && m.backend_kind == BackendKind::SoftwareOverlay);
+        if is_overlay {
+            let alpha = (u32::from(value) * 217 / 100).min(217) as u8;
+            tracing::info!(%id, alpha, "mock overlay: set alpha");
+            state.overlay_alpha.insert(id.clone(), alpha);
+        }
         Ok(())
     }
 
@@ -231,10 +263,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_three_monitors() {
+    async fn lists_four_monitors() {
         let backend = fast();
         let monitors = backend.list_monitors().await.unwrap();
-        assert_eq!(monitors.len(), 3);
+        assert_eq!(monitors.len(), 4);
         assert_eq!(
             monitors
                 .iter()
@@ -249,6 +281,25 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            monitors
+                .iter()
+                .filter(|m| m.connection == ConnectionType::Overlay)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_monitor_emulates_alpha() {
+        let backend = fast();
+        let overlay_id = MonitorId::new(r"overlay|\\.\DISPLAY3\Virtual Secondary Display");
+        backend.set_brightness(&overlay_id, 100).await.unwrap();
+        // 100% -> alpha 217 (жёсткий кламп 85%).
+        assert_eq!(backend.overlay_alpha(&overlay_id), 217);
+        backend.set_brightness(&overlay_id, 50).await.unwrap();
+        // 50% -> alpha 108 (50 * 217 / 100).
+        assert_eq!(backend.overlay_alpha(&overlay_id), 108);
     }
 
     #[tokio::test]
