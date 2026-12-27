@@ -2631,12 +2631,15 @@ name = "lumarust-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
+ "lumarust-daemon",
  "monitor-core",
  "slint",
  "slint-build",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.101.0",
 ]
 
 [[package]]

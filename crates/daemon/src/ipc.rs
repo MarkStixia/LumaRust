@@ -18,6 +18,33 @@ use crate::protocol::{Request, Response};
 #[cfg(windows)]
 pub const PIPE_NAME: &str = r"\\.\pipe\lumarust";
 
+/// Уведомление об изменении состояния мониторов вне UI (CLI, hotkey, tray).
+/// UI подписывается через [`ChangeNotifier::set`] и обновляется из event loop.
+pub struct ChangeNotifier {
+    inner: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl ChangeNotifier {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Установить колбэк (вызывается из потока, обработавшего запрос).
+    pub fn set(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
+    }
+
+    /// Оповестить подписчика; если подписчика нет — no-op.
+    pub fn fire(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = guard.as_ref() {
+            f();
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn socket_path() -> std::path::PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -28,8 +55,11 @@ pub fn socket_path() -> std::path::PathBuf {
 
 /// Запустить IPC-сервер (unix-сокет на macOS/Linux).
 #[cfg(unix)]
-pub async fn run_server(backend: Arc<dyn MonitorBackend>) -> anyhow::Result<()> {
-    run_server_at(socket_path(), backend).await
+pub async fn run_server(
+    backend: Arc<dyn MonitorBackend>,
+    notifier: Arc<ChangeNotifier>,
+) -> anyhow::Result<()> {
+    run_server_at(socket_path(), backend, notifier).await
 }
 
 /// Запустить IPC-сервер на конкретном пути unix-сокета (для тестов).
@@ -37,6 +67,7 @@ pub async fn run_server(backend: Arc<dyn MonitorBackend>) -> anyhow::Result<()> 
 pub async fn run_server_at(
     path: std::path::PathBuf,
     backend: Arc<dyn MonitorBackend>,
+    notifier: Arc<ChangeNotifier>,
 ) -> anyhow::Result<()> {
     use tokio::net::UnixListener;
     let _ = std::fs::remove_file(&path);
@@ -45,8 +76,9 @@ pub async fn run_server_at(
     loop {
         let (stream, _) = listener.accept().await?;
         let backend = backend.clone();
+        let notifier = notifier.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_stream(stream, backend).await {
+            if let Err(e) = handle_stream(stream, backend, notifier).await {
                 tracing::warn!(error = %e, "ipc connection error");
             }
         });
@@ -55,21 +87,29 @@ pub async fn run_server_at(
 
 /// Запустить IPC-сервер (named pipe на Windows).
 #[cfg(windows)]
-pub async fn run_server(backend: Arc<dyn MonitorBackend>) -> anyhow::Result<()> {
+pub async fn run_server(
+    backend: Arc<dyn MonitorBackend>,
+    notifier: Arc<ChangeNotifier>,
+) -> anyhow::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let mut server = ServerOptions::new().create(PIPE_NAME)?;
     tracing::info!(pipe = PIPE_NAME, "ipc server listening (named pipe)");
     loop {
         server.connect().await?;
         let backend = backend.clone();
-        if let Err(e) = handle_stream(&mut server, backend).await {
+        let notifier = notifier.clone();
+        if let Err(e) = handle_stream(&mut server, backend, notifier).await {
             tracing::warn!(error = %e, "ipc connection error");
         }
     }
 }
 
 /// Обслуживать одно соединение: читать строки-запросы, писать строки-ответы.
-async fn handle_stream<S>(stream: S, backend: Arc<dyn MonitorBackend>) -> anyhow::Result<()>
+async fn handle_stream<S>(
+    stream: S,
+    backend: Arc<dyn MonitorBackend>,
+    notifier: Arc<ChangeNotifier>,
+) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -98,7 +138,7 @@ where
                 continue;
             }
         };
-        let resp = dispatch(&backend, req).await;
+        let resp = dispatch(&backend, req, &notifier).await;
         write_response(&mut wr, &resp).await?;
     }
     Ok(())
@@ -115,8 +155,13 @@ where
     Ok(())
 }
 
-/// Диспетчер запросов в бэкенд.
-async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
+/// Диспетчер запросов в бэкенд. Мутирующие запросы оповещают [`ChangeNotifier`],
+/// чтобы UI (или другие клиенты) отразили изменение яркости.
+pub async fn dispatch(
+    backend: &Arc<dyn MonitorBackend>,
+    req: Request,
+    notifier: &ChangeNotifier,
+) -> Response {
     match req {
         Request::Ping => Response::Pong,
         Request::List => match backend.list_monitors().await {
@@ -137,7 +182,10 @@ async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
         Request::Set { id, value } => {
             let id = MonitorId::new(id);
             match backend.set_brightness(&id, value).await {
-                Ok(()) => Response::Ok,
+                Ok(()) => {
+                    notifier.fire();
+                    Response::Ok
+                }
                 Err(e) => Response::Err {
                     message: e.to_string(),
                 },
@@ -149,7 +197,10 @@ async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
                 Ok(cur) => {
                     let next = (i32::from(cur) + i32::from(delta)).clamp(0, 100) as u8;
                     match backend.set_brightness(&id, next).await {
-                        Ok(()) => Response::Ok,
+                        Ok(()) => {
+                            notifier.fire();
+                            Response::Ok
+                        }
                         Err(e) => Response::Err {
                             message: e.to_string(),
                         },
@@ -172,7 +223,10 @@ async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
         Request::VcpSet { id, code, value } => {
             let id = MonitorId::new(id);
             match backend.set_vcp(&id, code, value).await {
-                Ok(()) => Response::Ok,
+                Ok(()) => {
+                    notifier.fire();
+                    Response::Ok
+                }
                 Err(e) => Response::Err {
                     message: e.to_string(),
                 },
@@ -186,7 +240,10 @@ async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
                     .find(|m| m.connection == ConnectionType::Wmi)
                 {
                     Some(m) => match backend.set_brightness(&m.id, value).await {
-                        Ok(()) => Response::Ok,
+                        Ok(()) => {
+                            notifier.fire();
+                            Response::Ok
+                        }
                         Err(e) => Response::Err {
                             message: e.to_string(),
                         },
@@ -202,6 +259,7 @@ async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
         }
         Request::ResetSoftware => {
             backend.reset_software();
+            notifier.fire();
             Response::Ok
         }
     }
@@ -267,7 +325,7 @@ mod tests {
         let srv = backend.clone();
         let p = path.clone();
         let server = tokio::spawn(async move {
-            let _ = run_server_at(p, srv).await;
+            let _ = run_server_at(p, srv, Arc::new(ChangeNotifier::new())).await;
         });
 
         // Ждём, пока сервер забиндит сокет.
@@ -298,7 +356,7 @@ mod tests {
         let srv = backend.clone();
         let p = path.clone();
         let server = tokio::spawn(async move {
-            let _ = run_server_at(p, srv).await;
+            let _ = run_server_at(p, srv, Arc::new(ChangeNotifier::new())).await;
         });
         for _ in 0..50 {
             if path.exists() {

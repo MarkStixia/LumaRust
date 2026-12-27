@@ -32,14 +32,21 @@ const TRAY_CALLBACK: u32 = WM_APP + 3;
 const TRAY_ID: u32 = 1;
 
 // Id пунктов контекстного меню.
-const MENU_BRIGHTNESS_UP: usize = 1;
-const MENU_BRIGHTNESS_DOWN: usize = 2;
-const MENU_RESET: usize = 3;
-const MENU_EXIT: usize = 4;
+const MENU_TOGGLE: usize = 1;
+const MENU_BRIGHTNESS_UP: usize = 2;
+const MENU_BRIGHTNESS_DOWN: usize = 3;
+const MENU_RESET: usize = 4;
+const MENU_EXIT: usize = 5;
 
 struct Ctx {
     backend: Arc<dyn MonitorBackend>,
     handle: Handle,
+    /// Клик по иконке трея: показать/скрыть flyout.
+    on_toggle: Arc<dyn Fn() + Send + Sync>,
+    /// Яркость изменилась вне UI (hotkey/меню) — обновить flyout.
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    /// Пункт меню Exit: завершить приложение целиком.
+    on_exit: Arc<dyn Fn() + Send + Sync>,
 }
 
 thread_local! {
@@ -50,13 +57,16 @@ thread_local! {
 pub fn spawn(
     backend: Arc<dyn MonitorBackend>,
     handle: Handle,
+    on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    on_exit: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("lumarust-tray".to_owned())
         .spawn(move || {
             // SAFETY: весь Win32-код трея изолирован здесь, на выделенном потоке.
             unsafe {
-                run_tray_thread(backend, handle);
+                run_tray_thread(backend, handle, on_toggle, on_change, on_exit);
             }
         })
         .ok()
@@ -71,7 +81,13 @@ fn fill_tip(dst: &mut [u16; 128], text: &str) {
 }
 
 /// Главный цикл потока: класс, скрытое окно, иконка трея, message loop.
-unsafe fn run_tray_thread(backend: Arc<dyn MonitorBackend>, handle: Handle) {
+unsafe fn run_tray_thread(
+    backend: Arc<dyn MonitorBackend>,
+    handle: Handle,
+    on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    on_exit: Arc<dyn Fn() + Send + Sync>,
+) {
     let class_name = BSTR::from(CLASS_NAME);
     let hinstance = GetModuleHandleW(None)
         .map(|h| HINSTANCE(h.0))
@@ -109,7 +125,15 @@ unsafe fn run_tray_thread(backend: Arc<dyn MonitorBackend>, handle: Handle) {
     )
     .unwrap_or_default();
 
-    CTX.with(|ctx| *ctx.borrow_mut() = Some(Ctx { backend, handle }));
+    CTX.with(|ctx| {
+        *ctx.borrow_mut() = Some(Ctx {
+            backend,
+            handle,
+            on_toggle,
+            on_change,
+            on_exit,
+        })
+    });
 
     // Иконка в трее: tooltip "LumaRust", колбэк на WM_APP+3.
     let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
@@ -147,7 +171,14 @@ unsafe extern "system" fn tray_wndproc(
         TRAY_CALLBACK => {
             // lParam содержит событие мыши (WM_RBUTTONUP / WM_LBUTTONUP / ...).
             let event = lparam.0 as u32;
-            if matches!(event, WM_RBUTTONUP | WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
+            if matches!(event, WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
+                // ЛКМ — показать/скрыть flyout.
+                CTX.with(|cell| {
+                    if let Some(c) = cell.borrow().as_ref() {
+                        (c.on_toggle)();
+                    }
+                });
+            } else if event == WM_RBUTTONUP {
                 show_menu(hwnd);
             }
             return LRESULT(0);
@@ -158,11 +189,25 @@ unsafe extern "system" fn tray_wndproc(
                 if let Some(c) = cell.borrow().as_ref() {
                     let backend = c.backend.clone();
                     let handle = c.handle.clone();
+                    let on_change = c.on_change.clone();
                     match id {
-                        MENU_BRIGHTNESS_UP => handle.block_on(super::adjust_all(&backend, 5)),
-                        MENU_BRIGHTNESS_DOWN => handle.block_on(super::adjust_all(&backend, -5)),
-                        MENU_RESET => backend.reset_software(),
-                        MENU_EXIT => PostQuitMessage(0),
+                        MENU_TOGGLE => (c.on_toggle)(),
+                        MENU_BRIGHTNESS_UP => {
+                            handle.block_on(super::adjust_all(&backend, 5));
+                            on_change();
+                        }
+                        MENU_BRIGHTNESS_DOWN => {
+                            handle.block_on(super::adjust_all(&backend, -5));
+                            on_change();
+                        }
+                        MENU_RESET => {
+                            backend.reset_software();
+                            on_change();
+                        }
+                        MENU_EXIT => {
+                            (c.on_exit)();
+                            PostQuitMessage(0);
+                        }
                         _ => {}
                     }
                 }
@@ -181,6 +226,12 @@ unsafe fn show_menu(hwnd: HWND) {
     if menu.0.is_null() {
         return;
     }
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_TOGGLE,
+        &BSTR::from("Show / hide LumaRust"),
+    );
     let _ = AppendMenuW(
         menu,
         MF_STRING,

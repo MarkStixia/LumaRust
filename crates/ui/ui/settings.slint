@@ -2,7 +2,7 @@
 // slint::include_modules!() exposes Flyout and Settings together.
 // Mirrors lumarust.html / docs/ui-mockup.html exactly.
 
-import { ComboBox, HorizontalBox, ScrollView, VerticalBox } from "std-widgets.slint";
+import { ComboBox, HorizontalBox, LineEdit, ScrollView, VerticalBox } from "std-widgets.slint";
 import { Palette } from "tokens.slint";
 import { MonitorRow } from "components/monitor_row.slint";
 import { ToggleSwitch } from "components/toggle_switch.slint";
@@ -195,6 +195,8 @@ export component Flyout inherits Window {
     in-out property <bool> night-active: false;
     in property <bool> reset-enabled: false;
     in-out property <string> status-text: "";
+    // DWM backdrop (Mica/Acrylic) активен — фон прозрачный, systems blur просвечивает.
+    in-out property <bool> mica: true;
 
     callback link-toggled;
     callback rescan-clicked;
@@ -205,6 +207,7 @@ export component Flyout inherits Window {
 
     palette := Palette { theme: root.theme; }
 
+    title: "LumaRust";
     width: 360px;
     height: 480px;
     no-frame: true;
@@ -212,7 +215,7 @@ export component Flyout inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: palette.surface-flyout;
+        background: root.mica ? transparent : palette.surface-flyout;
 
         VerticalBox {
             padding: 12px;
@@ -334,6 +337,73 @@ export component Flyout inherits Window {
     }
 }
 
+// Карточка hotkey'а с live-перехватом клавиш: клик по "Change" фокусирует
+// скрытый FocusScope, следующие нажатия формируют комбинацию.
+component HotkeyCard {
+    in property <string> label;
+    in property <string> combo;
+    in property <int> theme: 0;
+    // raw — символ клавиши (event.text), mods — префикс модификаторов "Ctrl+Alt+".
+    // Маппинг стрелок/Escape в человекочитаемые имена делает Rust.
+    callback captured(string, string);
+
+    palette := Palette { theme: root.theme; }
+
+    scope := FocusScope {
+        width: 0;
+        height: 0;
+        key-pressed(event) => {
+            let mods = event.modifiers;
+            let modstr = (mods.control ? "Ctrl+" : "")
+                + (mods.alt ? "Alt+" : "")
+                + (mods.shift ? "Shift+" : "")
+                + (mods.meta ? "Win+" : "");
+            root.captured(event.text, modstr);
+            return accept;
+        }
+    }
+
+    Card {
+        theme: root.theme;
+        HorizontalBox {
+            spacing: 8px;
+            VerticalBox {
+                vertical-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.label;
+                    font-size: 14px;
+                    color: palette.text-primary;
+                }
+                Text {
+                    text: root.combo;
+                    font-size: 12px;
+                    color: palette.text-secondary;
+                }
+            }
+            Rectangle {
+                height: 28px;
+                border-radius: 4px;
+                border-color: palette.stroke;
+                border-width: 1px;
+                background: change-touch.has-hover ? palette.hover : transparent;
+                Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: 100%;
+                    text: scope.has-focus ? "Press keys…" : "Change";
+                    font-size: 13px;
+                    color: palette.text-primary;
+                    vertical-alignment: center;
+                }
+                change-touch := TouchArea {
+                    clicked => { scope.focus(); }
+                }
+            }
+        }
+    }
+}
+
 // === Settings window (520×420) ===
 export component Settings inherits Window {
     in-out property <int> theme: 0;
@@ -344,6 +414,8 @@ export component Settings inherits Window {
     in property <string> hotkey-increase: "Ctrl+Alt+Up";
     in property <string> hotkey-decrease: "Ctrl+Alt+Down";
     in property <string> hotkey-reset: "Ctrl+Alt+Shift+0";
+    // DWM backdrop (Mica) активен — фон прозрачный.
+    in-out property <bool> mica: true;
 
     property <int> tab: 0; // 0 = General, 1 = Monitors, 2 = Hotkeys
 
@@ -354,16 +426,19 @@ export component Settings inherits Window {
     callback monitor-hidden-toggled(string, bool);
     callback monitor-subzero-toggled(string, bool);
     callback monitor-mode-changed(string, string);
+    callback monitor-name-changed(string, string);
+    callback hotkey-captured(string, string, string);
 
     palette := Palette { theme: root.theme; }
 
+    title: "LumaRust Settings";
     width: 520px;
     height: 420px;
 
     Rectangle {
         width: 100%;
         height: 100%;
-        background: palette.surface-window;
+        background: root.mica ? transparent : palette.surface-window;
 
         VerticalBox {
             // === title bar ===
@@ -543,12 +618,14 @@ export component Settings inherits Window {
                                             spacing: 8px;
                                             HorizontalBox {
                                                 spacing: 8px;
-                                                Text {
+                                                LineEdit {
                                                     text: item.name;
-                                                    font-size: 14px;
-                                                    color: palette.text-primary;
+                                                    // Сохраняем имя по Enter (edited пересоздал бы
+                                                    // строку модели на каждое нажатие клавиши).
+                                                    accepted => {
+                                                        root.monitor-name-changed(item.id, self.text);
+                                                    }
                                                     horizontal-stretch: 1;
-                                                    overflow: elide;
                                                 }
                                                 if item.is-software:
                                                     Rectangle {
@@ -629,116 +706,29 @@ export component Settings inherits Window {
                             VerticalBox {
                                 spacing: 12px;
 
-                                Card {
-                                    theme: root.theme;
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        VerticalBox {
-                                            vertical-stretch: 1;
-                                            spacing: 2px;
-                                            Text {
-                                                text: "Increase brightness";
-                                                font-size: 14px;
-                                                color: palette.text-primary;
-                                            }
-                                            Text {
-                                                text: root.hotkey-increase;
-                                                font-size: 12px;
-                                                color: palette.text-secondary;
-                                            }
-                                        }
-                                        Rectangle {
-                                            height: 28px;
-                                            border-radius: 4px;
-                                            border-color: palette.stroke;
-                                            border-width: 1px;
-                                            background: inc-touch.has-hover ? palette.hover : transparent;
-                                            Text {
-                                                x: 12px;
-                                                width: parent.width - 24px;
-                                                height: 100%;
-                                                text: "Change";
-                                                font-size: 13px;
-                                                color: palette.text-primary;
-                                                vertical-alignment: center;
-                                            }
-                                            inc-touch := TouchArea { }
-                                        }
-                                    }
+                                Text {
+                                    text: "Global hotkeys work while the flyout is hidden. Click Change, then press the desired combination.";
+                                    font-size: 12px;
+                                    color: palette.text-secondary;
+                                    wrap: word-wrap;
                                 }
-                                Card {
+                                HotkeyCard {
+                                    label: "Increase brightness";
+                                    combo: root.hotkey-increase;
                                     theme: root.theme;
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        VerticalBox {
-                                            vertical-stretch: 1;
-                                            spacing: 2px;
-                                            Text {
-                                                text: "Decrease brightness";
-                                                font-size: 14px;
-                                                color: palette.text-primary;
-                                            }
-                                            Text {
-                                                text: root.hotkey-decrease;
-                                                font-size: 12px;
-                                                color: palette.text-secondary;
-                                            }
-                                        }
-                                        Rectangle {
-                                            height: 28px;
-                                            border-radius: 4px;
-                                            border-color: palette.stroke;
-                                            border-width: 1px;
-                                            background: dec-touch.has-hover ? palette.hover : transparent;
-                                            Text {
-                                                x: 12px;
-                                                width: parent.width - 24px;
-                                                height: 100%;
-                                                text: "Change";
-                                                font-size: 13px;
-                                                color: palette.text-primary;
-                                                vertical-alignment: center;
-                                            }
-                                            dec-touch := TouchArea { }
-                                        }
-                                    }
+                                    captured(raw, mods) => { root.hotkey-captured("increase", raw, mods); }
                                 }
-                                Card {
+                                HotkeyCard {
+                                    label: "Decrease brightness";
+                                    combo: root.hotkey-decrease;
                                     theme: root.theme;
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        VerticalBox {
-                                            vertical-stretch: 1;
-                                            spacing: 2px;
-                                            Text {
-                                                text: "Emergency reset";
-                                                font-size: 14px;
-                                                color: palette.text-primary;
-                                            }
-                                            Text {
-                                                text: root.hotkey-reset;
-                                                font-size: 12px;
-                                                color: palette.text-secondary;
-                                            }
-                                        }
-                                        Rectangle {
-                                            height: 28px;
-                                            border-radius: 4px;
-                                            border-color: palette.stroke;
-                                            border-width: 1px;
-                                            background: reset-touch.has-hover ? palette.hover : transparent;
-                                            Text {
-                                                x: 12px;
-                                                width: parent.width - 24px;
-                                                height: 100%;
-                                                text: "Change";
-                                                font-size: 13px;
-                                                color: palette.text-primary;
-                                                vertical-alignment: center;
-                                            }
-                                            reset-touch := TouchArea { }
-                                        }
-                                    }
+                                    captured(raw, mods) => { root.hotkey-captured("decrease", raw, mods); }
+                                }
+                                HotkeyCard {
+                                    label: "Emergency reset";
+                                    combo: root.hotkey-reset;
+                                    theme: root.theme;
+                                    captured(raw, mods) => { root.hotkey-captured("reset", raw, mods); }
                                 }
                             }
                     }

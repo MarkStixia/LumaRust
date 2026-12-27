@@ -21,43 +21,67 @@ export component MonitorRow {
     VerticalBox {
         spacing: 4px;
 
-        HorizontalBox {
-            spacing: 8px;
+        Rectangle {
+            height: 24px;
 
-            Text {
-                text: root.name;
-                color: palette.text-primary;
-                font-size: 14px;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
+            HorizontalBox {
+                spacing: 8px;
 
-            if root.is-software : Rectangle {
-                height: 16px;
-                width: 26px;
-                border-radius: 4px;
-                border-color: palette.accent;
-                border-width: 1px;
                 Text {
-                    text: "SW";
-                    color: palette.accent;
-                    font-size: 11px;
-                    font-weight: 600;
-                    width: 100%;
-                    height: 100%;
+                    text: root.name;
+                    color: palette.text-primary;
+                    font-size: 14px;
                     vertical-alignment: center;
-                    horizontal-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                if root.is-software : Rectangle {
+                    height: 16px;
+                    width: 26px;
+                    border-radius: 4px;
+                    border-color: palette.accent;
+                    border-width: 1px;
+                    Text {
+                        text: "SW";
+                        color: palette.accent;
+                        font-size: 11px;
+                        font-weight: 600;
+                        width: 100%;
+                        height: 100%;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: root.brightness-text;
+                    color: root.brightness < 0 ? palette.night : palette.text-primary;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    min-width: 40px;
+                    horizontal-alignment: right;
                 }
             }
 
-            Text {
-                text: root.brightness-text;
-                color: root.brightness < 0 ? palette.night : palette.text-primary;
-                font-size: 14px;
-                vertical-alignment: center;
-                min-width: 40px;
-                horizontal-alignment: right;
+            // Колесо над областью имени: ±5% за тик, Sub-Zero aware.
+            name-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                scroll-event(event) => {
+                    if (event.delta-y == 0) {
+                        return reject;
+                    }
+                    let lo = root.sub-zero ? -50 : 0;
+                    let step = event.delta-y > 0 ? -5 : 5;
+                    let v = max(lo, min(100, root.brightness + step));
+                    if (v == root.brightness) {
+                        return reject;
+                    }
+                    root.brightness = v;
+                    root.brightness-changed(v);
+                    return accept;
+                }
             }
         }
 

@@ -1,45 +1,274 @@
-//! LumaRust UI — Slint flyout + settings. Превью на macOS поверх MockBackend;
-//! на Windows будет реальный WindowsBackend + IPC + tray/hotkeys (Этап 6).
+//! LumaRust — единая точка входа.
+//!
+//! Без аргументов: трей + демон (IPC-сервер, воркер, hotkey'и) + скрытый Flyout;
+//! клик по иконке трея переключает Flyout. С аргументами (подкоманды list/get/set/...
+//! или флаги --list/--set/--offset/--vcp/--reset-software/--ping): консольный режим
+//! через IPC, Slint UI не запускается.
+//!
+//! Бэкенд: на Windows — настоящий (DDC/CI + WMI + overlay/gamma), иначе MockBackend;
+//! `--mock` принудительно MockBackend даже на Windows (превью без железа).
+
+#[cfg(target_os = "windows")]
+mod win_native;
 
 slint::include_modules!();
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
+use clap::{Parser, Subcommand};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
+use lumarust_daemon::config::{self, Config};
+use lumarust_daemon::ipc::{self, ChangeNotifier};
+use lumarust_daemon::protocol::{Request, Response};
 use monitor_core::models::{BackendKind, ConnectionType, MonitorId, MonitorInfo};
+use monitor_core::worker::{BrightnessWorker, WorkerConfig};
 use monitor_core::MonitorBackend;
 
-fn build_items(monitors: &[MonitorInfo]) -> Vec<MonitorItem> {
-    monitors
-        .iter()
-        .map(|m| {
-            let is_software = matches!(
-                m.backend_kind,
-                BackendKind::SoftwareOverlay | BackendKind::Gamma
-            );
-            // Внутренние WMI-дисплеи показываем в Sub-Zero (−20%), как в мокапе.
-            let sub_zero = matches!(m.connection, ConnectionType::Wmi);
-            let brightness = if sub_zero {
-                -20.0
-            } else {
-                f32::from(m.current_brightness)
-            };
-            MonitorItem {
-                name: m.name.clone().into(),
-                brightness,
-                brightness_text: format!("{}%", brightness as i32).into(),
-                is_software,
-                sub_zero,
-                hidden: false,
-                id: m.id.0.clone().into(),
-            }
-        })
-        .collect()
+#[derive(Parser)]
+#[command(
+    name = "lumarust",
+    version,
+    about = "LumaRust — monitor brightness control"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+
+    /// List monitors with current brightness.
+    #[arg(long)]
+    list: bool,
+    /// Read monitor brightness: --get <id>.
+    #[arg(long, value_name = "ID")]
+    get: Option<String>,
+    /// Set brightness: --set <id> --value <0..100>.
+    #[arg(long, value_name = "ID")]
+    set: Option<String>,
+    /// Value for --set/--panel (0..=100).
+    #[arg(long, value_name = "0..100")]
+    value: Option<u8>,
+    /// Set built-in panel (WMI) brightness: --panel <0..100>.
+    #[arg(long, value_name = "0..100")]
+    panel: Option<u8>,
+    /// Relative adjustment: --offset <id> --delta <-10|+10>.
+    #[arg(long, value_name = "ID")]
+    offset: Option<String>,
+    /// Delta for --offset (signed).
+    #[arg(long, allow_hyphen_values = true, value_name = "DELTA")]
+    delta: Option<i16>,
+    /// VCP operation: --vcp <id> --code <code> [--value <0..255>].
+    #[arg(long, value_name = "ID")]
+    vcp: Option<String>,
+    /// VCP code (decimal or hex) for --vcp.
+    #[arg(long, value_name = "CODE")]
+    code: Option<String>,
+    /// Emergency reset of software dimming.
+    #[arg(long)]
+    reset_software: bool,
+    /// Check daemon liveness.
+    #[arg(long)]
+    ping: bool,
+    /// MockBackend: preview without real hardware.
+    #[arg(long, global = true)]
+    mock: bool,
 }
 
-/// System/Dark → тёмная палитра (0), Light → светлая (1). В превью System = dark.
+#[derive(Subcommand)]
+enum Cmd {
+    /// List monitors with current brightness.
+    List,
+    /// Read monitor brightness.
+    Get { id: String },
+    /// Set brightness (0..=100).
+    Set { id: String, value: u8 },
+    /// Relative brightness adjustment (e.g. `-10` or `+10`).
+    Offset {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        delta: i16,
+    },
+    /// Read arbitrary VCP code (decimal or hex).
+    VcpGet { id: String, code: String },
+    /// Set arbitrary VCP code.
+    VcpSet { id: String, code: String, value: u8 },
+    /// Set built-in panel brightness (WMI).
+    Panel { value: u8 },
+    /// Emergency reset of software dimming.
+    ResetSoftware,
+    /// Check daemon liveness.
+    Ping,
+}
+
+/// Разобрать VCP-код: `0x10`/`0X10` (hex) либо decimal (`16`).
+fn parse_vcp(s: &str) -> anyhow::Result<u8> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Ok(u8::from_str_radix(hex, 16)?)
+    } else {
+        Ok(s.parse::<u8>()?)
+    }
+}
+
+fn request_from_cli(cli: &Cli) -> anyhow::Result<Option<Request>> {
+    if let Some(cmd) = &cli.cmd {
+        return Ok(Some(match cmd {
+            Cmd::List => Request::List,
+            Cmd::Get { id } => Request::Get { id: id.clone() },
+            Cmd::Set { id, value } => Request::Set {
+                id: id.clone(),
+                value: *value,
+            },
+            Cmd::Offset { id, delta } => Request::Offset {
+                id: id.clone(),
+                delta: *delta,
+            },
+            Cmd::VcpGet { id, code } => Request::VcpGet {
+                id: id.clone(),
+                code: parse_vcp(code)?,
+            },
+            Cmd::VcpSet { id, code, value } => Request::VcpSet {
+                id: id.clone(),
+                code: parse_vcp(code)?,
+                value: *value,
+            },
+            Cmd::Panel { value } => Request::Panel { value: *value },
+            Cmd::ResetSoftware => Request::ResetSoftware,
+            Cmd::Ping => Request::Ping,
+        }));
+    }
+
+    let mut req = None;
+    if cli.list {
+        req = Some(Request::List);
+    }
+    if let Some(id) = &cli.get {
+        req = Some(Request::Get { id: id.clone() });
+    }
+    if let Some(value) = cli.panel {
+        req = Some(Request::Panel { value });
+    }
+    if let Some(id) = &cli.set {
+        let value = cli
+            .value
+            .ok_or_else(|| anyhow::anyhow!("--set requires --value <0..100>"))?;
+        req = Some(Request::Set {
+            id: id.clone(),
+            value,
+        });
+    }
+    if let Some(id) = &cli.offset {
+        let delta = cli
+            .delta
+            .ok_or_else(|| anyhow::anyhow!("--offset requires --delta <-10|+10>"))?;
+        req = Some(Request::Offset {
+            id: id.clone(),
+            delta,
+        });
+    }
+    if let Some(id) = &cli.vcp {
+        let code = cli
+            .code
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--vcp requires --code <code>"))?;
+        let code = parse_vcp(&code)?;
+        req = Some(match cli.value {
+            Some(value) => Request::VcpSet {
+                id: id.clone(),
+                code,
+                value,
+            },
+            None => Request::VcpGet {
+                id: id.clone(),
+                code,
+            },
+        });
+    }
+    if cli.reset_software {
+        req = Some(Request::ResetSoftware);
+    }
+    if cli.ping {
+        req = Some(Request::Ping);
+    }
+    Ok(req)
+}
+
+/// Консольный режим: один запрос к работающему демону и печать ответа.
+fn run_cli(req: Request) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let resp = ipc::request(&req).await?;
+        match (req, resp) {
+            (Request::Ping, Response::Pong) => println!("pong"),
+            (Request::List, Response::Monitors { monitors }) => {
+                if monitors.is_empty() {
+                    println!("no monitors");
+                    return Ok::<(), anyhow::Error>(());
+                }
+                println!("{:<44} {:<16} {:>5}", "ID", "BACKEND", "BRIGHT");
+                for m in &monitors {
+                    println!(
+                        "{:<44} {:<16} {:>4}%",
+                        m.id.0,
+                        format!("{:?}", m.backend_kind).to_lowercase(),
+                        m.current_brightness
+                    );
+                }
+            }
+            (Request::Get { .. }, Response::Brightness { value }) => println!("{value}"),
+            (Request::VcpGet { .. }, Response::Vcp { code, value }) => {
+                println!("VCP {code:#04x} = {value}")
+            }
+            (
+                Request::Set { .. }
+                | Request::Offset { .. }
+                | Request::VcpSet { .. }
+                | Request::Panel { .. }
+                | Request::ResetSoftware,
+                Response::Ok,
+            ) => println!("ok"),
+            (_, Response::Err { message }) => anyhow::bail!("{message}"),
+            _ => anyhow::bail!("unexpected response from daemon"),
+        }
+        Ok(())
+    })
+}
+
+fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &Config) {
+    items.clear();
+    for m in monitors {
+        let mc = cfg.monitors.get(&m.id.0);
+        let name = mc
+            .and_then(|c| c.name.as_ref())
+            .cloned()
+            .unwrap_or_else(|| m.name.clone());
+        let hidden = mc.map(|c| c.hidden).unwrap_or(false);
+        // Пер-мониторный override; по умолчанию Sub-Zero включён для внутренних WMI-панелей (как в мокапе).
+        let sub_zero = mc
+            .and_then(|c| c.sub_zero)
+            .unwrap_or(matches!(m.connection, ConnectionType::Wmi));
+        let brightness = mc
+            .and_then(|c| c.brightness)
+            .map(f32::from)
+            .unwrap_or(f32::from(m.current_brightness));
+        let is_software = matches!(
+            m.backend_kind,
+            BackendKind::SoftwareOverlay | BackendKind::Gamma
+        );
+        items.push(MonitorItem {
+            name: name.into(),
+            brightness,
+            brightness_text: format!("{}%", brightness as i32).into(),
+            is_software,
+            sub_zero,
+            hidden,
+            id: m.id.0.clone().into(),
+        });
+    }
+}
+
+/// System/Dark → тёмная палитра (0), Light → светлая (1). System на Windows = dark.
 fn theme_from_pref(pref: &str) -> i32 {
     if pref == "Light" {
         1
@@ -48,42 +277,108 @@ fn theme_from_pref(pref: &str) -> i32 {
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+fn save_cfg(cfg: &Arc<Mutex<Config>>) {
+    let guard = cfg.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = config::save(&guard) {
+        tracing::warn!(error = %e, "config save failed");
+    }
+}
 
-    // Превью-бэкенд: MockBackend (4 монитора: WMI, 2x DDC/CI, overlay).
-    let backend = std::sync::Arc::new(monitor_core::mock::MockBackend::new());
-    let rt = tokio::runtime::Builder::new_current_thread()
+fn cfg_lock(cfg: &Arc<Mutex<Config>>) -> std::sync::MutexGuard<'_, Config> {
+    cfg.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(target_os = "windows")]
+type ConcreteBackend = monitor_core::WindowsBackend;
+#[cfg(not(target_os = "windows"))]
+type ConcreteBackend = monitor_core::mock::MockBackend;
+
+fn select_backend(
+    cfg: &Arc<Mutex<Config>>,
+    mock: bool,
+) -> (Arc<dyn MonitorBackend>, Option<Arc<ConcreteBackend>>) {
+    #[cfg(target_os = "windows")]
+    {
+        if mock {
+            tracing::info!("--mock: using MockBackend");
+            return (Arc::new(monitor_core::mock::MockBackend::new()), None);
+        }
+        tracing::info!("using WindowsBackend (DDC/CI + WMI + SDR white level + software dimming)");
+        let cfg_guard = cfg_lock(cfg);
+        let mut gamma_devices = std::collections::HashSet::new();
+        for (id, mc) in &cfg_guard.monitors {
+            if mc.gamma_ramp {
+                gamma_devices.insert(id.clone());
+                if let Some((_, device)) = id.split_once('|') {
+                    gamma_devices.insert(device.to_owned());
+                }
+            }
+        }
+        let backend_arc: Arc<monitor_core::WindowsBackend> =
+            Arc::new(monitor_core::WindowsBackend::new());
+        backend_arc.set_gamma_devices(gamma_devices);
+        backend_arc.set_sub_zero(cfg_guard.sub_zero);
+        drop(cfg_guard);
+        (backend_arc.clone(), Some(backend_arc))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (cfg, mock);
+        tracing::info!("using MockBackend (non-Windows host)");
+        (Arc::new(monitor_core::mock::MockBackend::new()), None)
+    }
+}
+fn run_gui(cli: &Cli) -> anyhow::Result<()> {
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "config load failed, using defaults");
+            Config::default()
+        }
+    };
+    let cfg = Arc::new(Mutex::new(cfg));
+
+    let (backend, concrete_backend) = select_backend(&cfg, cli.mock);
+    #[cfg(not(target_os = "windows"))]
+    let _ = &concrete_backend;
+    let worker = Arc::new(BrightnessWorker::new(
+        backend.clone(),
+        WorkerConfig::default(),
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let monitors = rt.block_on(backend.list_monitors())?;
+    let handle = rt.handle().clone();
 
-    let items: Rc<RefCell<Vec<MonitorItem>>> = Rc::new(RefCell::new(build_items(&monitors)));
+    // IPC-сервер: CLI-клиенты и внешние инструменты говорят с этим процессом.
+    let notifier = Arc::new(ChangeNotifier::new());
+    {
+        let backend = backend.clone();
+        let notifier = notifier.clone();
+        rt.spawn(async move {
+            if let Err(e) = ipc::run_server(backend, notifier).await {
+                tracing::warn!(error = %e, "ipc server stopped");
+            }
+        });
+    }
 
     let flyout = Flyout::new()?;
     let settings = Settings::new()?;
 
-    flyout.set_theme(0);
-    flyout.set_linked(false);
-    flyout.set_night_active(true); // Built-in Display в мокапе на −20%
-    flyout.set_reset_enabled(true);
+    let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
-    settings.set_theme(0);
-    settings.set_autostart(true);
-    settings.set_link_default(false);
-    settings.set_theme_pref("System".into());
-
-    // Общий refresh: перерисовывает модель обоих окон из items.
+    // Общий refresh: перестраивает модели обоих окон из items.
     let flyout_weak = flyout.as_weak();
     let settings_weak = settings.as_weak();
     let items_for_refresh = items.clone();
-    let refresh: Rc<dyn Fn()> = Rc::new(move || {
-        let model = ModelRc::new(VecModel::from(items_for_refresh.borrow().clone()));
+    let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let model = ModelRc::new(VecModel::from(
+            items_for_refresh
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        ));
         if let Some(f) = flyout_weak.upgrade() {
             f.set_monitor_model(model.clone());
         }
@@ -91,6 +386,37 @@ fn main() -> anyhow::Result<()> {
             s.set_monitor_model(model);
         }
     });
+
+    // Изменения из CLI/hotkey/трея → обновление UI внутри event loop Slint.
+    let refresh_for_notify = refresh.clone();
+    notifier.set(Arc::new(move || {
+        let f = refresh_for_notify.clone();
+        let _ = slint::invoke_from_event_loop(move || f());
+    }));
+
+    // Первичная загрузка мониторов.
+    let monitors = rt.block_on(worker.list_monitors())?;
+    rebuild_items(
+        &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+        &monitors,
+        &cfg_lock(&cfg),
+    );
+
+    {
+        let c = cfg_lock(&cfg);
+        let theme = theme_from_pref(&c.theme);
+        flyout.set_theme(theme);
+        flyout.set_linked(c.link_default);
+        flyout.set_night_active(c.sub_zero);
+        flyout.set_reset_enabled(true);
+        settings.set_theme(theme);
+        settings.set_autostart(c.autostart);
+        settings.set_link_default(c.link_default);
+        settings.set_theme_pref(c.theme.clone().into());
+        settings.set_hotkey_increase(c.hotkeys.increase.clone().into());
+        settings.set_hotkey_decrease(c.hotkeys.decrease.clone().into());
+        settings.set_hotkey_reset(c.hotkeys.reset.clone().into());
+    }
     refresh();
 
     // --- Открытие/закрытие Settings ---
@@ -107,14 +433,17 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    // --- Тема (System/Dark/Light) ---
+    // --- Тема (System/Dark/Light): палитра + config + DWM dark mode ---
     let flyout_weak = flyout.as_weak();
     let settings_weak = settings.as_weak();
+    let cfg_theme = cfg.clone();
     settings.on_theme_pref_changed(move || {
         let pref = settings_weak
             .upgrade()
             .map(|s| s.get_theme_pref().to_string())
             .unwrap_or_else(|| "System".to_string());
+        cfg_theme.lock().unwrap_or_else(|p| p.into_inner()).theme = pref.clone();
+        save_cfg(&cfg_theme);
         let theme = theme_from_pref(&pref);
         if let Some(f) = flyout_weak.upgrade() {
             f.set_theme(theme);
@@ -122,41 +451,148 @@ fn main() -> anyhow::Result<()> {
         if let Some(s) = settings_weak.upgrade() {
             s.set_theme(theme);
         }
+        #[cfg(target_os = "windows")]
+        {
+            let dark = theme == 0;
+            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                win_native::set_dark_mode(hwnd, dark);
+            }
+            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                win_native::set_dark_mode(hwnd, dark);
+            }
+        }
     });
 
-    // --- General toggles (превью: только логируем; на Windows — запись в config/Run) ---
-    settings.on_autostart_changed(move || tracing::info!("autostart toggled"));
-    settings.on_link_default_changed(move || tracing::info!("link displays by default toggled"));
+    // --- Autostart: config + HKCU\...\Run ---
+    let settings_weak = settings.as_weak();
+    let cfg_auto = cfg.clone();
+    settings.on_autostart_changed(move || {
+        let autostart = settings_weak
+            .upgrade()
+            .map(|s| s.get_autostart())
+            .unwrap_or(false);
+        cfg_auto.lock().unwrap_or_else(|p| p.into_inner()).autostart = autostart;
+        save_cfg(&cfg_auto);
+        #[cfg(target_os = "windows")]
+        if let Err(e) = win_native::set_autostart(autostart) {
+            tracing::warn!(error = %e, "autostart registry write failed");
+        }
+        tracing::info!("autostart: {autostart}");
+    });
 
-    // --- Monitors tab: per-monitor toggles / software mode ---
-    let items_hidden = items.clone();
-    let refresh_hidden = refresh.clone();
+    // --- Link displays by default ---
+    let settings_weak = settings.as_weak();
+    let cfg_link = cfg.clone();
+    settings.on_link_default_changed(move || {
+        let link = settings_weak
+            .upgrade()
+            .map(|s| s.get_link_default())
+            .unwrap_or(false);
+        cfg_link
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .link_default = link;
+        save_cfg(&cfg_link);
+        tracing::info!("link displays by default: {link}");
+    });
+
+    // --- Вкладка Monitors: hide / sub-zero / software mode / имя ---
+    let items_mon = items.clone();
+    let refresh_mon = refresh.clone();
+    let cfg_mon = cfg.clone();
     settings.on_monitor_hidden_toggled(move |id, hidden| {
-        for it in items_hidden.borrow_mut().iter_mut() {
+        cfg_mon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .monitors
+            .entry(id.to_string())
+            .or_default()
+            .hidden = hidden;
+        save_cfg(&cfg_mon);
+        for it in items_mon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
             if it.id.as_str() == id.as_str() {
                 it.hidden = hidden;
             }
         }
-        refresh_hidden();
+        refresh_mon();
         tracing::info!("monitor {id} hidden: {hidden}");
     });
-    let items_subzero = items.clone();
-    let refresh_subzero = refresh.clone();
+
+    let items_sub = items.clone();
+    let refresh_sub = refresh.clone();
+    let cfg_sub = cfg.clone();
     settings.on_monitor_subzero_toggled(move |id, sub| {
-        for it in items_subzero.borrow_mut().iter_mut() {
+        cfg_sub
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .monitors
+            .entry(id.to_string())
+            .or_default()
+            .sub_zero = Some(sub);
+        save_cfg(&cfg_sub);
+        for it in items_sub
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
             if it.id.as_str() == id.as_str() {
                 it.sub_zero = sub;
             }
         }
-        refresh_subzero();
+        refresh_sub();
         tracing::info!("monitor {id} sub-zero: {sub}");
     });
+
+    #[cfg(target_os = "windows")]
+    let windows_backend_for_mode = concrete_backend.clone();
+    let cfg_mode = cfg.clone();
     settings.on_monitor_mode_changed(move |id, mode| {
-        // На Windows — выбор Overlay/Gamma в config + set_gamma_devices.
+        let gamma = mode == "Gamma LUT";
+        cfg_mode
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .monitors
+            .entry(id.to_string())
+            .or_default()
+            .gamma_ramp = gamma;
+        save_cfg(&cfg_mode);
+        #[cfg(target_os = "windows")]
+        if let Some(wb) = windows_backend_for_mode.as_ref() {
+            wb.set_gamma_device(&id, gamma);
+        }
         tracing::info!("software mode for {id}: {mode}");
     });
 
-    // --- Header: link / rescan ---
+    let items_name = items.clone();
+    let refresh_name = refresh.clone();
+    let cfg_name = cfg.clone();
+    settings.on_monitor_name_changed(move |id, name| {
+        cfg_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .monitors
+            .entry(id.to_string())
+            .or_default()
+            .name = Some(name.to_string());
+        save_cfg(&cfg_name);
+        for it in items_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
+            if it.id.as_str() == id.as_str() {
+                it.name = name.clone().into();
+            }
+        }
+        refresh_name();
+        tracing::info!("monitor {id} renamed: {name}");
+    });
+
+    // --- Шапка: link / rescan ---
     let flyout_link = flyout.as_weak();
     flyout.on_link_toggled(move || {
         let linked = flyout_link
@@ -165,25 +601,70 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or(false);
         tracing::info!("link displays: {linked}");
     });
+
     let flyout_rescan = flyout.as_weak();
+    let items_rescan = items.clone();
+    let refresh_rescan = refresh.clone();
+    let worker_rescan = worker.clone();
+    let handle_rescan = handle.clone();
+    let cfg_rescan = cfg.clone();
     flyout.on_rescan_clicked(move || {
         if let Some(f) = flyout_rescan.upgrade() {
             f.set_status_text("Rescanning displays…".into());
         }
-        tracing::info!("rescan displays");
+        let cfg_snap = cfg_rescan.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let worker = worker_rescan.clone();
+        let items = items_rescan.clone();
+        let refresh = refresh_rescan.clone();
+        let fw = flyout_rescan.clone();
+        handle_rescan.spawn(async move {
+            let result = worker.list_monitors().await;
+            let _ = slint::invoke_from_event_loop(move || match result {
+                Ok(monitors) => {
+                    rebuild_items(
+                        &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+                        &monitors,
+                        &cfg_snap,
+                    );
+                    refresh();
+                    if let Some(f) = fw.upgrade() {
+                        f.set_status_text(format!("Found {} displays", monitors.len()).into());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "rescan failed");
+                    if let Some(f) = fw.upgrade() {
+                        f.set_status_text(format!("Rescan failed: {e}").into());
+                    }
+                }
+            });
+        });
     });
 
-    // --- Footer: Night/Sub-Zero + Reset ---
+    // --- Футер: Night/Sub-Zero + Reset ---
     let items_night = items.clone();
     let refresh_night = refresh.clone();
     let flyout_night = flyout.as_weak();
+    let cfg_night = cfg.clone();
+    #[cfg(target_os = "windows")]
+    let windows_backend_night = concrete_backend.clone();
     flyout.on_night_toggled(move || {
         // Slint уже переключил night-active до вызова колбэка.
         let night = flyout_night
             .upgrade()
             .map(|f| f.get_night_active())
             .unwrap_or(false);
-        for it in items_night.borrow_mut().iter_mut() {
+        cfg_night.lock().unwrap_or_else(|p| p.into_inner()).sub_zero = night;
+        save_cfg(&cfg_night);
+        #[cfg(target_os = "windows")]
+        if let Some(wb) = windows_backend_night.as_ref() {
+            wb.set_sub_zero(night);
+        }
+        for it in items_night
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
             if it.sub_zero {
                 it.brightness = if night { -20.0 } else { 0.0 };
                 it.brightness_text = format!("{}%", it.brightness as i32).into();
@@ -194,38 +675,272 @@ fn main() -> anyhow::Result<()> {
     });
 
     let backend_reset = backend.clone();
+    let notifier_reset = notifier.clone();
     let flyout_reset = flyout.as_weak();
     flyout.on_reset_clicked(move || {
         backend_reset.reset_software();
+        notifier_reset.fire();
         if let Some(f) = flyout_reset.upgrade() {
             f.set_status_text("Software dimming reset".into());
         }
         tracing::info!("emergency reset via UI");
     });
 
-    // --- Слайдер яркости: обновляем модель + бэкенд ---
+    // --- Ползунок/колесо яркости: оптимистичное обновление модели + очередь воркера ---
     let items_bright = items.clone();
-    let backend_bright = backend.clone();
-    let refresh_bright = refresh;
+    let refresh_bright = refresh.clone();
+    let flyout_link_bright = flyout.as_weak();
+    let worker_bright = worker.clone();
+    let handle_bright = handle.clone();
     flyout.on_brightness_changed(move |id, value| {
-        let mut found = false;
-        for it in items_bright.borrow_mut().iter_mut() {
+        for it in items_bright
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
             if it.id.as_str() == id.as_str() {
                 it.brightness = value;
                 it.brightness_text = format!("{}%", value as i32).into();
-                found = true;
                 break;
             }
         }
         refresh_bright();
-        if found {
-            // Sub-Zero (<0) → оверлей на аппаратном 0%; превью-clamp в 0..100.
-            let hw = value.clamp(0.0, 100.0) as u8;
-            let _ = rt.block_on(backend_bright.set_brightness(&MonitorId(id.to_string()), hw));
-        }
+
+        let linked = flyout_link_bright
+            .upgrade()
+            .map(|f| f.get_linked())
+            .unwrap_or(false);
+        let ids: Vec<String> = if linked {
+            items_bright
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|it| !it.hidden)
+                .map(|it| it.id.to_string())
+                .collect()
+        } else {
+            vec![id.to_string()]
+        };
+
+        let worker = worker_bright.clone();
+        let handle = handle_bright.clone();
+        handle.spawn(async move {
+            for mid in ids {
+                let mon_id = MonitorId::new(mid.clone());
+                let result: anyhow::Result<()> = async {
+                    if value < 0.0 {
+                        // Sub-Zero: железо в 0%, оверлей берёт отрицательную часть.
+                        worker.set_brightness(&mon_id, 0).await?;
+                        let overlay_value = ((value + 50.0) * 2.0).clamp(0.0, 100.0) as u8;
+                        let ov_id = match mid.split_once('|') {
+                            Some((_, device)) => MonitorId::new(format!("overlay|{device}")),
+                            None => mon_id.clone(),
+                        };
+                        worker.set_brightness(&ov_id, overlay_value).await?;
+                    } else {
+                        worker.set_brightness(&mon_id, value as u8).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    tracing::warn!(error = %e, monitor = %mid, "brightness set failed");
+                }
+            }
+        });
     });
 
+    // --- Hotkey'и: живая перерегистрация через HotkeyController ---
+    #[cfg(target_os = "windows")]
+    let hotkeys_ctrl: Arc<Mutex<Option<monitor_core::windows::hotkeys::HotkeyController>>> =
+        Arc::new(Mutex::new(None));
+    #[cfg(target_os = "windows")]
+    let hotkeys_ctrl_cb = hotkeys_ctrl.clone();
+    let settings_weak_hk = settings.as_weak();
+    let cfg_hk = cfg.clone();
+    settings.on_hotkey_captured(move |slot, raw, mods| {
+        let raw_str = raw.to_string();
+        let mods_str = mods.to_string();
+        // Escape (или пустой символ) — отмена перехвата.
+        if raw_str == "\u{1b}" || raw_str.is_empty() {
+            return;
+        }
+        // Стрелки приходят как X11-коды F700..F703 (см. i-slint-common key_codes.rs).
+        let key_name: String = match raw_str.as_str() {
+            "\u{F700}" => "Up".to_string(),
+            "\u{F701}" => "Down".to_string(),
+            "\u{F702}" => "Left".to_string(),
+            "\u{F703}" => "Right".to_string(),
+            other => other.to_uppercase(),
+        };
+        let combo_str = format!("{mods_str}{key_name}");
+        {
+            let mut c = cfg_hk.lock().unwrap_or_else(|p| p.into_inner());
+            match slot.as_str() {
+                "increase" => c.hotkeys.increase = combo_str.clone(),
+                "decrease" => c.hotkeys.decrease = combo_str.clone(),
+                "reset" => c.hotkeys.reset = combo_str.clone(),
+                _ => {}
+            }
+        }
+        save_cfg(&cfg_hk);
+        if let Some(s) = settings_weak_hk.upgrade() {
+            match slot.as_str() {
+                "increase" => s.set_hotkey_increase(combo_str.clone().into()),
+                "decrease" => s.set_hotkey_decrease(combo_str.clone().into()),
+                "reset" => s.set_hotkey_reset(combo_str.clone().into()),
+                _ => {}
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (inc, dec, rst) = {
+                let c = cfg_lock(&cfg_hk);
+                (
+                    c.hotkeys.increase.clone(),
+                    c.hotkeys.decrease.clone(),
+                    c.hotkeys.reset.clone(),
+                )
+            };
+            if let Some(ctrl) = hotkeys_ctrl_cb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                ctrl.reconfigure(&inc, &dec, &rst);
+            }
+        }
+        tracing::info!("hotkey {slot} -> {combo_str}");
+    });
+
+    // --- Windows: DWM backdrop, toolwindow flyout, autostart, трей + hotkey'и ---
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+            let mica = win_native::apply_flyout_backdrop(hwnd);
+            flyout.set_mica(mica);
+            win_native::make_flyout_toolwindow_topmost(hwnd);
+            let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
+                let flyout_weak = flyout.as_weak();
+                move || {
+                    let fw = flyout_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(f) = fw.upgrade() {
+                            let _ = f.window().hide();
+                        }
+                    });
+                }
+            });
+            win_native::subclass_hide_on_focus_loss(hwnd, on_hide);
+        }
+        let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
+        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+            let mica = win_native::apply_settings_backdrop(hwnd, dark);
+            settings.set_mica(mica);
+        }
+        if cfg_lock(&cfg).autostart {
+            if let Err(e) = win_native::set_autostart(true) {
+                tracing::warn!(error = %e, "autostart registry write failed");
+            }
+        }
+
+        // Трей + глобальные hotkey'и: отдельные Win32-потоки.
+        let handle_tray = handle.clone();
+        let on_toggle: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let flyout_weak = flyout.as_weak();
+            move || {
+                let fw = flyout_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(f) = fw.upgrade() {
+                        let win = f.window();
+                        if win.is_visible() {
+                            let _ = win.hide();
+                        } else {
+                            let scale = win.scale_factor();
+                            let size = win.size();
+                            let w = (size.width as f32 / scale) as i32;
+                            let h = (size.height as f32 / scale) as i32;
+                            if let Some((x, y)) =
+                                win_native::flyout_position_near_taskbar(scale, w, h)
+                            {
+                                let _ = win.set_position(slint::WindowPosition::Logical(
+                                    slint::LogicalPosition::new(x as f32, y as f32),
+                                ));
+                            }
+                            let _ = win.show();
+                        }
+                    }
+                });
+            }
+        });
+        let on_change_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
+        let (inc, dec, rst) = {
+            let c = cfg_lock(&cfg);
+            (
+                c.hotkeys.increase.clone(),
+                c.hotkeys.decrease.clone(),
+                c.hotkeys.reset.clone(),
+            )
+        };
+        let (_hk_join, controller) = monitor_core::windows::hotkeys::spawn(
+            backend.clone(),
+            handle_tray.clone(),
+            &inc,
+            &dec,
+            &rst,
+            on_change_tray.clone(),
+        );
+        *hotkeys_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = Some(controller);
+        let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+            let _ = slint::quit_event_loop();
+        });
+        monitor_core::windows::tray::spawn(
+            backend.clone(),
+            handle_tray,
+            on_toggle,
+            on_change_tray,
+            on_exit,
+        );
+        tracing::info!("tray icon + global hotkeys started");
+    }
+
+    // Panic hook: восстановить gamma LUT и скрыть оверлеи при панике.
+    let panic_backend = backend.clone();
+    std::panic::set_hook(Box::new(move |_| {
+        panic_backend.reset_software();
+    }));
+
+    // Windows: старт скрытым в трей (клик по иконке переключает flyout); --mock — превью с окном.
+    #[cfg(target_os = "windows")]
+    if !cli.mock {
+        tracing::info!("starting hidden in tray");
+    }
+    #[cfg(target_os = "windows")]
+    if cli.mock {
+        flyout.show()?;
+    }
+    #[cfg(not(target_os = "windows"))]
     flyout.show()?;
+
     slint::run_event_loop()?;
+
+    // Грациф-завершение: остановить задачи воркера.
+    handle.block_on(worker.shutdown());
     Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    if let Some(req) = request_from_cli(&cli)? {
+        // Консольный режим: Slint UI не запускаем.
+        return run_cli(req);
+    }
+    run_gui(&cli)
 }

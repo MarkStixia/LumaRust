@@ -61,6 +61,15 @@ export component BrightnessSlider {
             }
             root.set-value(self.pressed-value + root.size-to-value(touch-area.mouse-x - touch-area.pressed-x, root.width - 20px));
         }
+        // Колесо над ползунком: шаг ±5%, диапазон Sub-Zero aware.
+        scroll-event(event) => {
+            if (!root.enabled || event.delta-y == 0) {
+                return reject;
+            }
+            let step = event.delta-y > 0 ? -5 : 5;
+            root.set-value(root.value + step);
+            return accept;
+        }
     }
 
     focus-scope := FocusScope {

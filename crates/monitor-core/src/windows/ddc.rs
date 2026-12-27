@@ -1,6 +1,6 @@
 //! DDC/CI (MCCS) через dxva2: физические мониторы и VCP-коды.
 //!
-//! Весь unsafe-код集中 здесь: RAII-обёртка [`PhysicalMonitors`] гарантирует
+//! Весь unsafe-код сосредоточен здесь: RAII-обёртка [`PhysicalMonitors`] гарантирует
 //! `DestroyPhysicalMonitors` при дропе, а чтение/запись VCP — тонкие обёртки
 //! над `GetVCPFeatureAndVCPFeatureReply` / `SetVCPFeature`.
 

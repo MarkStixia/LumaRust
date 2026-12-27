@@ -5,6 +5,7 @@
 //! минимален и сосредоточен в тонких RAII-обёртках.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -32,9 +33,10 @@ pub struct WindowsBackend {
     /// Gamma ramp (SetDeviceGammaRamp, SDR only) per-monitor.
     gamma: Arc<GammaBackend>,
     /// Мониторы с включённым gamma ramp (device_path `\\.\DISPLAYn` или полный id).
-    gamma_devices: HashSet<String>,
+    /// Interior mutability: переключение из Settings-UI без `&mut self`.
+    gamma_devices: Mutex<HashSet<String>>,
     /// Sub-Zero: при яркости 0 дополнительно затемняем оверлеем ниже аппаратного 0%.
-    sub_zero: bool,
+    sub_zero: AtomicBool,
     /// Кэш яркости программных оверлеев (аппаратно не читается).
     software_brightness: Arc<Mutex<HashMap<String, u8>>>,
 }
@@ -42,8 +44,11 @@ pub struct WindowsBackend {
 impl std::fmt::Debug for WindowsBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WindowsBackend")
-            .field("sub_zero", &self.sub_zero)
-            .field("gamma_devices", &self.gamma_devices)
+            .field("sub_zero", &self.sub_zero.load(Ordering::Relaxed))
+            .field(
+                "gamma_devices",
+                &self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -53,20 +58,32 @@ impl WindowsBackend {
         Self {
             overlay: Arc::new(OverlayManager::new()),
             gamma: Arc::new(GammaBackend::new()),
-            gamma_devices: HashSet::new(),
-            sub_zero: false,
+            gamma_devices: Mutex::new(HashSet::new()),
+            sub_zero: AtomicBool::new(false),
             software_brightness: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     /// Включить gamma ramp для мониторов из конфига (id или device_path).
-    pub fn set_gamma_devices(&mut self, devices: HashSet<String>) {
-        self.gamma_devices = devices;
+    pub fn set_gamma_devices(&self, devices: HashSet<String>) {
+        let mut guard = self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
+        guard.extend(devices);
+    }
+
+    /// Переключить gamma ramp одного монитора (Settings → "Gamma LUT").
+    pub fn set_gamma_device(&self, id: &str, on: bool) {
+        let mut guard = self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner());
+        if on {
+            guard.insert(id.to_owned());
+        } else {
+            guard.remove(id);
+        }
     }
 
     /// Включить/выключить sub-zero затемнение.
-    pub fn set_sub_zero(&mut self, on: bool) {
-        self.sub_zero = on;
+    pub fn set_sub_zero(&self, on: bool) {
+        self.sub_zero.store(on, Ordering::Relaxed);
     }
 
     fn cached_brightness(&self, id: &str) -> Option<u8> {
@@ -467,7 +484,11 @@ impl MonitorBackend for WindowsBackend {
             .unwrap_or_default();
 
         // Gamma ramp (опция per-monitor) — вместо оверлея, если включена.
-        if self.gamma_devices.contains(&device) || self.gamma_devices.contains(&id) {
+        let gamma_on = {
+            let guard = self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner());
+            guard.contains(&device) || guard.contains(&id)
+        };
+        if gamma_on {
             let gamma = self.gamma.clone();
             let dev = device.clone();
             let ok = task::spawn_blocking(move || gamma.set_brightness(&dev, value))
@@ -492,7 +513,7 @@ impl MonitorBackend for WindowsBackend {
         res?;
 
         // Sub-Zero: при яркости 0 дополнительно затемняем оверлеем ниже аппаратного 0%.
-        if self.sub_zero && value == 0 {
+        if self.sub_zero.load(Ordering::Relaxed) && value == 0 {
             let overlay_id = MonitorId::new(format!("overlay|{device}"));
             self.overlay.set_brightness(&overlay_id, 0);
         }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Запускать свёрнутым в трей (без окна).
     #[serde(default)]
@@ -18,12 +18,39 @@ pub struct Config {
     /// плавно активирует программный оверлей поверх монитора.
     #[serde(default)]
     pub sub_zero: bool,
+    /// Тема интерфейса: `"System"` | `"Dark"` | `"Light"`.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Связывать яркость всех мониторов (двигать ползунок — менять все).
+    #[serde(default)]
+    pub link_default: bool,
+    /// Запускать LumaRust при входе в Windows (запись в `HKCU\...\Run`).
+    #[serde(default)]
+    pub autostart: bool,
     /// Пер-мониторные переопределения по id монитора.
     #[serde(default)]
     pub monitors: HashMap<String, MonitorConfig>,
     /// Глобальные hotkey'ы (яркость +/-, аварийный сброс).
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            startup_minimized: false,
+            sub_zero: false,
+            theme: default_theme(),
+            link_default: false,
+            autostart: false,
+            monitors: HashMap::new(),
+            hotkeys: HotkeyConfig::default(),
+        }
+    }
+}
+
+fn default_theme() -> String {
+    "System".to_owned()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +61,15 @@ pub struct MonitorConfig {
     /// Использовать Gamma Ramp (`SetDeviceGammaRamp`) вместо оверлея (только SDR).
     #[serde(default)]
     pub gamma_ramp: bool,
+    /// Пользовательское имя монитора (переопределяет имя из EDID/WMI).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Скрыть монитор из flyout.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Индивидуальный Sub-Zero для монитора (переопределяет глобальный флаг).
+    #[serde(default)]
+    pub sub_zero: Option<bool>,
 }
 
 /// Глобальные hotkey'ы. Формат строки: `"Ctrl+Alt+Shift+0"` (модификаторы через `+`).
@@ -129,23 +165,36 @@ mod tests {
         let mut cfg = Config::default();
         cfg.startup_minimized = true;
         cfg.sub_zero = true;
+        cfg.theme = "Dark".to_owned();
+        cfg.autostart = true;
         let mut mon = MonitorConfig::default();
         mon.brightness = Some(80);
+        mon.name = Some("Dell U2723QE".to_owned());
+        mon.hidden = true;
+        mon.sub_zero = Some(true);
         cfg.monitors.insert("ddcci|dell".to_owned(), mon);
 
         let text = toml::to_string(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert!(back.startup_minimized);
         assert!(back.sub_zero);
-        assert_eq!(
-            back.monitors.get("ddcci|dell").unwrap().brightness,
-            Some(80)
-        );
+        assert_eq!(back.theme, "Dark");
+        assert!(back.autostart);
+        let m = back.monitors.get("ddcci|dell").unwrap();
+        assert_eq!(m.brightness, Some(80));
+        assert_eq!(m.name.as_deref(), Some("Dell U2723QE"));
+        assert!(m.hidden);
+        assert_eq!(m.sub_zero, Some(true));
     }
 
     #[test]
     fn missing_config_is_default() {
         // config_path может не существовать в чистом окружении — load не паникует.
         let _ = load().unwrap();
+    }
+
+    #[test]
+    fn default_theme_is_system() {
+        assert_eq!(Config::default().theme, "System");
     }
 }

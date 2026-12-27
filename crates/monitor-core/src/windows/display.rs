@@ -73,7 +73,7 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
         info.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         info.header.adapterId = path.targetInfo.adapterId;
         info.header.id = path.targetInfo.id;
-        // SAFETY: header — первый字段 DISPLAYCONFIG_TARGET_DEVICE_NAME, size заполнен.
+        // SAFETY: header — первое поле DISPLAYCONFIG_TARGET_DEVICE_NAME, size заполнен.
         let ok = DisplayConfigGetDeviceInfo(&mut info.header);
         if ok == 0 {
             continue;

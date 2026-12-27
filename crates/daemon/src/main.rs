@@ -46,24 +46,43 @@ async fn main() -> anyhow::Result<()> {
 
     // Tray + глобальные hotkey'ы (только Windows): отдельные Win32-потоки.
     #[cfg(target_os = "windows")]
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<()>(1);
+    #[cfg(target_os = "windows")]
     {
         let handle = tokio::runtime::Handle::current();
-        monitor_core::windows::hotkeys::spawn(
+        let notifier = Arc::new(ipc::ChangeNotifier::new());
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
+        let (join, _hotkeys) = monitor_core::windows::hotkeys::spawn(
             backend.clone(),
             handle.clone(),
             &cfg.hotkeys.increase,
             &cfg.hotkeys.decrease,
             &cfg.hotkeys.reset,
+            on_change.clone(),
         );
-        monitor_core::windows::tray::spawn(backend.clone(), handle);
+        let _ = join;
+        // В standalone-daemon режиме flyout'а нет — клик по иконке только логируется.
+        let on_toggle: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(|| tracing::info!("tray toggle requested (no UI in daemon mode)"));
+        // Tray Exit: сигнал главному циклу завершиться.
+        let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = exit_tx.try_send(());
+        });
+        monitor_core::windows::tray::spawn(backend.clone(), handle, on_toggle, on_change, on_exit);
         tracing::info!("tray icon + global hotkeys started");
     }
 
     tracing::info!("lumarust daemon starting");
+    let notifier = Arc::new(ipc::ChangeNotifier::new());
     tokio::select! {
-        _ = ipc::run_server(backend.clone()) => {}
+        _ = ipc::run_server(backend.clone(), notifier) => {}
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("ctrl-c received, resetting software dimming");
+            backend.reset_software();
+        }
+        #[cfg(target_os = "windows")]
+        _ = exit_rx.recv() => {
+            tracing::info!("tray exit requested, resetting software dimming");
             backend.reset_software();
         }
     }
@@ -85,7 +104,7 @@ fn select_backend(cfg: &config::Config) -> Arc<dyn MonitorBackend> {
                 }
             }
         }
-        let mut backend = WindowsBackend::new();
+        let backend = WindowsBackend::new();
         backend.set_gamma_devices(gamma_devices);
         backend.set_sub_zero(cfg.sub_zero);
         Arc::new(backend)
