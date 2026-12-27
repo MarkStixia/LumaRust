@@ -1,20 +1,205 @@
-import { Slider } from "std-widgets.slint";
+// Custom Fluent brightness slider, 1:1 with docs/ui-mockup.html:
+//  - 32px hit area, 6px track (radius 3px), 20px round thumb
+//  - thumb ring: 5px idle / 3px hover / 6px pressed (animated, 100ms)
+//  - normal range 0..100%: accent fill left of thumb
+//  - Sub-Zero range -50..100%: night zone left of 0%, 2px gap at 0%,
+//    accent fill between 0% and thumb (value >= 0) or night fill thumb..0% (value < 0)
+//  - scale labels "Sub-Zero" / "0%" / "100%" for Sub-Zero monitors
 
-// Ползнок яркости. Скаффолд: встроенный Slider (drag + click из коробки).
-// Кастомный Fluent-слайдер с thumb-ring анимацией и Sub-Zero зоной — Этап 6.
+import { HorizontalBox } from "std-widgets.slint";
+import { Palette } from "../tokens.slint";
+
 export component BrightnessSlider {
-    in property <float> value: 0;
+    in-out property <float> value: 0;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
     in property <bool> sub-zero: false;
+    in property <bool> enabled: true;
+    in property <int> theme: 0;
     callback changed(float);
 
-    height: 28px;
+    palette := Palette { theme: root.theme; }
 
-    Slider {
-        value: root.value;
-        minimum: root.sub-zero ? -50 : 0;
-        maximum: 100;
-        changed(v) => {
-            root.changed(v);
+    property <float> eff-min: sub-zero ? -50 : minimum;
+    property <float> frac: (value - eff-min) / (maximum - eff-min);
+    property <float> zero-frac: (0 - eff-min) / (maximum - eff-min);
+    // thumb center / 0% position, inset by thumb radius (10px) like a native range input
+    property <length> thumb-cx: 10px + frac * (root.width - 20px);
+    property <length> zero-cx: 10px + zero-frac * (root.width - 20px);
+
+    property <bool> handle-pressed: touch-area.pressed;
+    property <bool> handle-has-hover:
+        touch-area.mouse-x >= thumb-cx - 10px && touch-area.mouse-x <= thumb-cx + 10px &&
+        touch-area.mouse-y >= 6px && touch-area.mouse-y <= 26px;
+
+    height: sub-zero ? 46px : 32px;
+    width: 100%;
+
+    forward-focus: focus-scope;
+
+    touch-area := TouchArea {
+        property <float> pressed-value;
+        enabled: root.enabled;
+        pointer-event(event) => {
+            if (event.button != PointerEventButton.left) {
+                return;
+            }
+            if (event.kind == PointerEventKind.up) {
+                root.handle-pressed = false;
+                return;
+            }
+            if (!root.handle-has-hover) {
+                root.set-value(root.size-to-value(touch-area.mouse-x, root.width) + eff-min);
+            }
+            self.pressed-value = value;
+            focus-scope.focus();
+            root.handle-pressed = true;
+        }
+        moved => {
+            if (!self.enabled) {
+                return;
+            }
+            root.set-value(self.pressed-value + root.size-to-value(touch-area.mouse-x - touch-area.pressed-x, root.width - 20px));
+        }
+    }
+
+    focus-scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (!root.enabled) {
+                return reject;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.set-value(value + 5);
+                return accept;
+            } else if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.set-value(value - 5);
+                return accept;
+            } else if (event.text == Key.Home) {
+                root.set-value(eff-min);
+                return accept;
+            } else if (event.text == Key.End) {
+                root.set-value(maximum);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    pure function size-to-value(size: length, range: length) -> float {
+        size * (maximum - eff-min) / range;
+    }
+
+    public function set-value(v: float) {
+        if !root.enabled {
+            return;
+        }
+        let clamped = max(eff-min, min(maximum, v));
+        if (value == clamped) {
+            return;
+        }
+        root.value = clamped;
+        root.changed(root.value);
+    }
+
+    // --- track (rail base) ---
+    Rectangle {
+        x: 0;
+        y: 13px;
+        width: 100%;
+        height: 6px;
+        border-radius: 3px;
+        background: palette.track;
+    }
+
+    // --- Sub-Zero night zone (left of 0%) ---
+    if root.sub-zero : Rectangle {
+        x: 0;
+        y: 13px;
+        width: root.zero-cx;
+        height: 6px;
+        border-radius: 3px;
+        background: value < 0 ? palette.night : (theme == 0 ? #74639A : #B098D6);
+    }
+
+    // --- accent fill: normal (0..thumb) or Sub-Zero value>=0 (0%..thumb) ---
+    if !root.sub-zero || value >= 0 : Rectangle {
+        x: root.sub-zero ? root.zero-cx + 1px : 0;
+        y: 13px;
+        width: root.sub-zero ? (thumb-cx - zero-cx - 1px) : thumb-cx;
+        height: 6px;
+        border-radius: 3px;
+        background: palette.accent;
+    }
+
+    // --- night solid fill: Sub-Zero value<0 (thumb..0%) ---
+    if root.sub-zero && value < 0 : Rectangle {
+        x: thumb-cx;
+        y: 13px;
+        width: zero-cx - thumb-cx;
+        height: 6px;
+        background: palette.night;
+    }
+
+    // --- 2px visual gap at 0% (Sub-Zero only) ---
+    if root.sub-zero : Rectangle {
+        x: root.zero-cx - 1px;
+        y: 13px;
+        width: 2px;
+        height: 6px;
+        background: palette.surface-window;
+    }
+
+    // --- thumb: 20px accent circle, ring 5/3/6px ---
+    Rectangle {
+        x: thumb-cx - 10px;
+        y: 6px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: palette.accent;
+        border-color: palette.thumb-ring;
+        border-width: handle-pressed ? 6px : (touch-area.has-hover ? 3px : 5px);
+        animate border-width {
+            duration: 100ms;
+            easing: ease-out;
+        }
+        drop-shadow-color: #00000055;
+        drop-shadow-offset-x: 0;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-blur: 4px;
+    }
+
+    // --- scale labels (Sub-Zero only) ---
+    if root.sub-zero : HorizontalBox {
+        x: 0;
+        y: 30px;
+        width: 100%;
+        height: 16px;
+        Text {
+            text: "Sub-Zero";
+            color: palette.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: "0%";
+            color: palette.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: "100%";
+            color: palette.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
         }
     }
 }

@@ -1,17 +1,20 @@
-// Дизайн-токены LumaRust. Тёмная тема — активная; светлая и System — Этап 6.
-// Палитра перенесена из эталонного макета docs/ui-mockup.html.
+// Design tokens ported 1:1 from docs/ui-mockup.html (Fluent / Windows 11).
+// theme: 0 = dark, 1 = light. Colors resolve via ternary so a single Palette
+// component can be reused by every window and child component.
 
-export struct Tokens {
-    surface-flyout: color,
-    surface-window: color,
-    surface-card: color,
-    stroke: color,
-    hover: color,
-    text-primary: color,
-    text-secondary: color,
-    accent: color,
-    on-accent: color,
-    night: color,
-    track: color,
-    thumb-ring: color,
+export component Palette {
+    in property <int> theme; // 0 = dark, 1 = light
+
+    in property <color> surface-flyout: theme == 0 ? #28282AE0 : #F3F3F3E0; // mica 88%
+    in property <color> surface-window: theme == 0 ? #202020 : #F3F3F3;
+    in property <color> surface-card: theme == 0 ? #2D2D2F : #FBFBFB;
+    in property <color> stroke: theme == 0 ? #FFFFFF17 : #00000014; // white 9% / black 8%
+    in property <color> hover: theme == 0 ? #FFFFFF12 : #0000000E; // white 7% / black 5.5%
+    in property <color> text-primary: theme == 0 ? #FFFFFF : #1B1B1B;
+    in property <color> text-secondary: theme == 0 ? #C5C5C5 : #5F5F5F;
+    in property <color> accent: theme == 0 ? #60CDFF : #005FB8;
+    in property <color> on-accent: theme == 0 ? #003049 : #FFFFFF;
+    in property <color> night: theme == 0 ? #B99AFF : #7A4FC0;
+    in property <color> track: theme == 0 ? #9A9A9A : #8A8A8A;
+    in property <color> thumb-ring: theme == 0 ? #454545 : #FFFFFF;
 }

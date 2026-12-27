@@ -1,0 +1,40 @@
+// Fluent-style toggle switch (.sw in docs/ui-mockup.html): 40×20, radius 10,
+// rail border when off, accent fill + knob-right when on.
+
+import { Palette } from "../tokens.slint";
+
+export component ToggleSwitch {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <int> theme: 0;
+    callback toggled;
+
+    palette := Palette { theme: root.theme; }
+    width: 40px;
+    height: 20px;
+
+    Rectangle {
+        border-radius: 10px;
+        background: root.checked ? palette.accent : palette.surface-card;
+        border-color: root.checked ? palette.accent : palette.track;
+        border-width: 1px;
+
+        Rectangle {
+            x: root.checked ? parent.width - 18px : 2px;
+            y: 2px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: root.checked ? palette.on-accent : palette.text-primary;
+            animate x { duration: 120ms; easing: ease-out; }
+        }
+
+        touch-area := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                root.checked = !root.checked;
+                root.toggled();
+            }
+        }
+    }
+}
