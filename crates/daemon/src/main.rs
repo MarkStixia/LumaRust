@@ -31,6 +31,28 @@ async fn main() -> anyhow::Result<()> {
 
     let backend = select_backend(&cfg);
 
+    // Первичное сканирование мониторов при старте: кэш не пуст, ошибка не глотается.
+    match backend.list_monitors().await {
+        Ok(monitors) => {
+            tracing::info!(
+                count = monitors.len(),
+                "initial monitor scan at daemon startup"
+            );
+            for m in &monitors {
+                tracing::info!(
+                    name = %m.name,
+                    ?m.backend_kind,
+                    brightness = m.current_brightness,
+                    id = %m.id.0,
+                    "initial scan monitor"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "initial monitor scan FAILED at daemon startup");
+        }
+    }
+
     // --reset-software: аварийный сброс программного затемнения при старте
     // (на случай, если предыдущий запуск оставил оверлеи затемнёнными).
     if std::env::args().any(|a| a == "--reset-software") {
@@ -51,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let handle = tokio::runtime::Handle::current();
         let notifier = Arc::new(ipc::ChangeNotifier::new());
+        let notifier_rescan = notifier.clone();
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
         let (join, _hotkeys) = monitor_core::windows::hotkeys::spawn(
             backend.clone(),
@@ -64,11 +87,26 @@ async fn main() -> anyhow::Result<()> {
         // В standalone-daemon режиме flyout'а нет — клик по иконке только логируется.
         let on_toggle: Arc<dyn Fn() + Send + Sync> =
             Arc::new(|| tracing::info!("tray toggle requested (no UI in daemon mode)"));
+        let on_settings: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(|| tracing::info!("tray menu: settings (no UI in daemon mode)"));
+        // Rescan: трей уже сделал list_monitors; уведомляем IPC-клиентов об изменении.
+        let on_rescan: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            tracing::info!("tray rescan: notifying IPC clients");
+            notifier_rescan.fire();
+        });
         // Tray Exit: сигнал главному циклу завершиться.
         let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = exit_tx.try_send(());
         });
-        monitor_core::windows::tray::spawn(backend.clone(), handle, on_toggle, on_change, on_exit);
+        monitor_core::windows::tray::spawn(
+            backend.clone(),
+            handle,
+            on_toggle,
+            on_settings,
+            on_rescan,
+            on_change,
+            on_exit,
+        );
         tracing::info!("tray icon + global hotkeys started");
     }
 

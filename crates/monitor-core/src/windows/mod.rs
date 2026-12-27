@@ -170,9 +170,26 @@ pub(crate) async fn adjust_all(backend: &Arc<dyn MonitorBackend>, delta: i8) {
 
 /// Собрать список мониторов: DDC/CI + WMI, с дедупликацией встроенных панелей.
 fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
-    let ddcci = unsafe { ddc::enumerate() }.map_err(backend_io)?;
+    // DDC/CI может не ответить вовсе (dxva2 недоступен, нет MCCS-мониторов) —
+    // изолируем ошибку и продолжаем со WMI/SDR/overlay, а не роняем весь список.
+    let ddcci = match unsafe { ddc::enumerate() } {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "DDC/CI enumerate failed; continuing with WMI/SDR/overlay");
+            Vec::new()
+        }
+    };
     // WMI может отсутствовать на десктопах без встроенной панели — не фатально.
-    let wmi_list = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
+    let wmi_list = match unsafe { wmi::enumerate_wmi_brightness() } {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "WMI enumerate failed (WBEM_E_NOT_SUPPORTED / RPC_E_TOO_LATE на десктопах)"
+            );
+            Vec::new()
+        }
+    };
     let wmi_upper: Vec<String> = wmi_list
         .iter()
         .map(|m| m.instance_name.to_uppercase())
@@ -248,7 +265,14 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
         // get_sdr_white_level отвечает только на HDR-панелях; SDR-мониторы отсеиваются.
         let level = match unsafe { display::get_sdr_white_level(&d) } {
             Ok(l) => l,
-            Err(_) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    device = %d.device_path,
+                    error = %e,
+                    "get_sdr_white_level failed (не HDR-панель или DisplayConfig недоступен)"
+                );
+                continue;
+            }
         };
         let name = if !d.friendly_name.is_empty() {
             d.friendly_name.clone()
@@ -267,36 +291,95 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
         });
     }
 
+    tracing::info!(
+        count = result.len(),
+        "list_monitors_blocking: hardware monitors collected"
+    );
+    for m in &result {
+        tracing::info!(
+            name = %m.name,
+            ?m.backend_kind,
+            brightness = m.current_brightness,
+            id = %m.id.0,
+            "hardware monitor"
+        );
+    }
     Ok(result)
 }
 
 /// Список мониторов + программные оверлеи для дисплеев без аппаратного управления.
+///
+/// Источник дисплеев для `[SW]`-фолбэка — `EnumDisplayMonitors` (надёжнее
+/// `QueryDisplayConfig`: работает даже когда DisplayConfig не отвечает). Каждый
+/// активный `HMONITOR`, не покрытый DDC/CI / WMI / SDR, обязательно попадает в
+/// список как `BackendKind::SoftwareOverlay` — на системе с подключённым
+/// дисплеем `list_monitors()` не должен возвращать пустой список.
 fn list_monitors_with_overlay(
     cache: HashMap<String, u8>,
 ) -> Result<Vec<MonitorInfo>, BackendError> {
     let mut result = list_monitors_blocking()?;
 
-    // Аппаратные device_path, уже покрытые DDC/CI / WMI / SDR.
+    // Аппаратные device_path / szDevice, уже покрытые DDC/CI / WMI / SDR.
     let hardware_paths: HashSet<String> = result
         .iter()
         .filter_map(|m| m.id.0.split_once('|').map(|(_, d)| d.to_owned()))
         .collect();
+    // DDC/CI-мониторы могут иметь id по описанию (когда DisplayConfig не ответил) —
+    // собираем и их, чтобы не задублировать [SW]-оверлеем.
+    let ddcci_descriptions: Vec<String> = result
+        .iter()
+        .filter(|m| m.id.0.starts_with("ddcci|"))
+        .filter_map(|m| m.id.0.strip_prefix("ddcci|").map(str::to_string))
+        .collect();
 
     let wmi_list = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
-    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
+    let handles = unsafe { display::enumerate_monitor_handles() };
 
-    for d in displays {
-        if hardware_paths.contains(&d.device_path) {
+    let mut overlay_count = 0;
+    for h in &handles {
+        let (sz_device, rc) = match unsafe { display::monitor_info_ex(*h) } {
+            Some(v) => v,
+            None => {
+                tracing::warn!("GetMonitorInfoW failed for an active monitor; skipping overlay");
+                continue;
+            }
+        };
+        tracing::info!(
+            device = %sz_device,
+            rect = format!("{}x{} @({}, {})", rc.right - rc.left, rc.bottom - rc.top, rc.left, rc.top),
+            "monitor handle (overlay scan)"
+        );
+
+        // Покрыт DDC/CI по device_path?
+        if hardware_paths.contains(&sz_device) {
             continue;
         }
-        if wmi_covers(&d.device_path, &wmi_list) {
+        // Покрыт WMI?
+        if wmi_covers(&sz_device, &wmi_list) {
             continue;
         }
-        let id = format!("overlay|{}", d.device_path);
-        let name = if !d.friendly_name.is_empty() {
-            d.friendly_name.clone()
+        // Покрыт SDR white level?
+        if result
+            .iter()
+            .any(|m| m.id.0 == format!("sdr|{}", sz_device))
+        {
+            continue;
+        }
+        // DDC/CI по описанию (DisplayConfig не ответил): сверяем с физическим описанием.
+        let phys_desc = unsafe {
+            ddc::PhysicalMonitors::acquire(*h)
+                .map(|p| p.description())
+                .unwrap_or_default()
+        };
+        if !phys_desc.is_empty() && ddcci_descriptions.iter().any(|d| d == &phys_desc) {
+            continue;
+        }
+
+        let id = format!("overlay|{}", sz_device);
+        let name = if !sz_device.is_empty() {
+            sz_device.clone()
         } else {
-            d.device_path.clone()
+            "Display".to_string()
         };
         result.push(MonitorInfo {
             id: MonitorId::new(id.clone()),
@@ -308,6 +391,29 @@ fn list_monitors_with_overlay(
             needs_normalization: false,
             backend_kind: BackendKind::SoftwareOverlay,
         });
+        overlay_count += 1;
+    }
+
+    tracing::info!(
+        total = result.len(),
+        overlays = overlay_count,
+        handles = handles.len(),
+        "list_monitors_with_overlay: final monitor list"
+    );
+    for m in &result {
+        tracing::info!(
+            name = %m.name,
+            ?m.backend_kind,
+            brightness = m.current_brightness,
+            id = %m.id.0,
+            "final monitor"
+        );
+    }
+
+    if result.is_empty() {
+        tracing::error!(
+            "list_monitors returned EMPTY: no HMONITOR from EnumDisplayMonitors and no DDC/CI/WMI/SDR monitors"
+        );
     }
 
     Ok(result)

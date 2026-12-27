@@ -11,7 +11,9 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{GetLastError, LPARAM, LUID, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
 
 use super::{wide_to_string, win32_error};
 
@@ -51,6 +53,10 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
     let sizes =
         GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count);
     if sizes.0 != 0 {
+        tracing::warn!(
+            win32_error = sizes.0,
+            "QueryDisplayConfig: GetDisplayConfigBufferSizes failed"
+        );
         return Err(win32_error(sizes.0 as i32));
     }
     let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
@@ -64,8 +70,17 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
         None,
     );
     if hr.0 != 0 {
+        tracing::warn!(
+            hresult = format!("0x{:08X}", hr.0),
+            "QueryDisplayConfig failed"
+        );
         return Err(win32_error(hr.0 as i32));
     }
+    tracing::info!(
+        paths = path_count,
+        modes = mode_count,
+        "QueryDisplayConfig: active paths"
+    );
     let mut out = Vec::new();
     for path in paths.iter() {
         let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
@@ -76,6 +91,10 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
         // SAFETY: header — первое поле DISPLAYCONFIG_TARGET_DEVICE_NAME, size заполнен.
         let ok = DisplayConfigGetDeviceInfo(&mut info.header);
         if ok == 0 {
+            tracing::warn!(
+                win32_error = GetLastError().0,
+                "DisplayConfigGetDeviceInfo(GET_TARGET_NAME) failed for a path"
+            );
             continue;
         }
         out.push(DisplayEntry {
@@ -111,8 +130,31 @@ pub unsafe fn enumerate_monitor_handles() -> Vec<HMONITOR> {
         handles: Vec::new(),
     };
     let ptr = &mut state as *mut EnumState as isize;
-    let _ = EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr));
+    let ok = EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr));
+    if ok.0 == 0 {
+        tracing::warn!(win32_error = GetLastError().0, "EnumDisplayMonitors failed");
+    }
+    tracing::info!(
+        count = state.handles.len(),
+        "EnumDisplayMonitors: active monitor handles"
+    );
     state.handles
+}
+
+/// `(szDevice, rcMonitor)` для `HMONITOR` через `GetMonitorInfoW` + `MONITORINFOEXW`.
+///
+/// `szDevice` — путь устройства вида `\\.\DISPLAY1`; используется как фолбэк-имя
+/// и как ключ покрытия, когда EDID-имя из DisplayConfig недоступно.
+pub unsafe fn monitor_info_ex(hmonitor: HMONITOR) -> Option<(String, RECT)> {
+    let mut mie = MONITORINFOEXW::default();
+    // cbSize = размер MONITORINFOEXW, чтобы GetMonitorInfoW заполнил и szDevice.
+    mie.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let ok = GetMonitorInfoW(hmonitor, std::ptr::addr_of_mut!(mie).cast::<MONITORINFO>());
+    if ok.0 == 0 {
+        tracing::warn!(win32_error = GetLastError().0, "GetMonitorInfoW failed");
+        return None;
+    }
+    Some((wide_to_string(&mie.szDevice), mie.monitorInfo.rcMonitor))
 }
 
 /// Прочитать SDR white level (яркость HDR-панели в nits).

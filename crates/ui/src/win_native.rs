@@ -22,11 +22,15 @@ use windows::Win32::System::Registry::{
     KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GetCursorPos, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, SetWindowLongPtrW,
-    SetWindowPos, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
@@ -34,11 +38,18 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Имя значения autostart.
 const RUN_VALUE: &str = "LumaRust";
 
-/// Subclass-контекст flyout'а: оригинальный wndproc + колбэк автоскрытия.
+/// Subclass-контекст flyout'а: оригинальный wndproc + колбэк автоскрытия
+/// + момент последнего скрытия (cooldown против дёрганья при показе).
 struct SubclassCtx {
     orig: isize,
     on_hide: Arc<dyn Fn() + Send + Sync>,
+    /// Метка времени последнего скрытия (мс от Unix-epoch) для cooldown 350 мс.
+    last_hide_ms: std::cell::Cell<u128>,
 }
+
+/// Cooldown автоскрытия по потере фокуса: не скрывать flyout сразу после показа
+/// (иначе показ/скрытие дёргаются при фокус-перехватах).
+const FOCUS_LOSS_COOLDOWN_MS: u128 = 350;
 
 thread_local! {
     static SUBCLASS: std::cell::RefCell<Option<SubclassCtx>> = const { std::cell::RefCell::new(None) };
@@ -128,6 +139,10 @@ fn dwm_set(
 /// Flyout: скругления + transient backdrop (Mica/Acrylic поверх других окон).
 /// Возвращает false, если backdrop не поддерживается (Win10) — UI переключится
 /// на непрозрачный фон из Palette.
+///
+/// Временно не вызывается (сплошной фон flyout'а); вернём для Mica после
+/// проверки на реальном железе.
+#[allow(dead_code)]
 pub fn apply_flyout_backdrop(hwnd: HWND) -> bool {
     let corner = dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
     let backdrop = dwm_set(
@@ -151,12 +166,19 @@ pub fn set_dark_mode(hwnd: HWND, dark: bool) {
     let _ = dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
 }
 
-/// Flyout: toolwindow (не в Alt+Tab, не в таскбаре) + topmost.
+/// Flyout: toolwindow (не в Alt+Tab, не в таскбаре) + topmost. Снимаем
+/// `WS_EX_APPWINDOW`, ставим `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`. Если окно уже
+/// показано — SW_HIDE → смена стилей → SetWindowPos(SWP_FRAMECHANGED) → SW_SHOW,
+/// чтобы Windows применила новый стиль без пересоздания окна.
 pub fn make_flyout_toolwindow_topmost(hwnd: HWND) {
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex = (ex as u32 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut style = ex & !(WS_EX_APPWINDOW.0);
+        style |= WS_EX_TOOLWINDOW.0;
+        style |= WS_EX_TOPMOST.0;
+        // Скрыть → сменить стили → применить (FRAMECHANGED) → показать заново.
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -164,22 +186,23 @@ pub fn make_flyout_toolwindow_topmost(hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        tracing::info!(
+            exstyle = format!("0x{:X}", style),
+            "flyout toolwindow+topmost applied"
         );
     }
 }
 
-/// Позиция flyout'а у таскбара (правый нижний угол work area монитора под
-/// курсором, отступ 12px). Возвращает логические координаты для Slint
-/// `set_position` (физические пиксели делятся на scale factor).
-///
-/// `flyout_w`/`flyout_h` — размер окна в логических пикселях.
-pub fn flyout_position_near_taskbar(
-    scale: f32,
-    flyout_w: i32,
-    flyout_h: i32,
-) -> Option<(i32, i32)> {
+/// Физическая позиция flyout'а у панели задач (правый нижний угол work area
+/// монитора под курсором, отступ 12px). `phys_w`/`phys_h` — физический размер
+/// окна в пикселях; координаты клампятся в рабочую область. Возвращает `(x, y)`
+/// — верхний левый угол в физических пикселях (для SetWindowPos).
+pub fn flyout_position_near_taskbar(hwnd: HWND, phys_w: i32, phys_h: i32) -> (i32, i32) {
     unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -189,11 +212,48 @@ pub fn flyout_position_near_taskbar(
         };
         let _ = GetMonitorInfoW(hmon, &mut mi);
         let work = mi.rcWork;
-        let margin = 12;
-        let x = work.right - margin - flyout_w;
-        let y = work.bottom - margin - flyout_h;
-        let scale = scale.max(0.01);
-        Some(((x as f32 / scale) as i32, (y as f32 / scale) as i32))
+        let pad = 12;
+        let mut x = work.right - phys_w - pad;
+        let mut y = work.bottom - phys_h - pad;
+        // Кламп в рабочую область (окно не должно уходить за границы монитора).
+        x = x.clamp(work.left, (work.right - phys_w).max(work.left));
+        y = y.clamp(work.top, (work.bottom - phys_h).max(work.top));
+        let dpi = GetDpiForWindow(hwnd);
+        tracing::info!(
+            dpi,
+            scale = dpi as f32 / 96.0,
+            work_area = format!(
+                "{}x{} @({}, {})",
+                work.right - work.left,
+                work.bottom - work.top,
+                work.left,
+                work.top
+            ),
+            x,
+            y,
+            phys_w,
+            phys_h,
+            "flyout position computed"
+        );
+        (x, y)
+    }
+}
+
+/// Показать flyout: позиционировать через SetWindowPos (физические координаты
+/// и размер, без SWP_NOSIZE), поставить в foreground, залогировать показ.
+pub fn show_flyout_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        tracing::info!(x, y, phys_w, phys_h, "flyout_show: positioned + shown");
     }
 }
 
@@ -206,9 +266,17 @@ pub fn subclass_hide_on_focus_loss(hwnd: HWND, on_hide: Arc<dyn Fn() + Send + Sy
             *s.borrow_mut() = Some(SubclassCtx {
                 orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
                 on_hide,
+                last_hide_ms: std::cell::Cell::new(0),
             });
         });
     }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 unsafe extern "system" fn flyout_wndproc(
@@ -221,7 +289,15 @@ unsafe extern "system" fn flyout_wndproc(
         WM_KILLFOCUS => {
             SUBCLASS.with(|s| {
                 if let Some(c) = s.borrow().as_ref() {
-                    (c.on_hide)();
+                    let now = now_ms();
+                    // Cooldown: не скрывать сразу после показа (фокус-перехваты).
+                    if now.saturating_sub(c.last_hide_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
+                        c.last_hide_ms.set(now);
+                        tracing::info!("focus_lost: hiding flyout");
+                        (c.on_hide)();
+                    } else {
+                        tracing::info!("focus_lost: within 350ms cooldown, ignoring");
+                    }
                 }
             });
         }
@@ -230,7 +306,12 @@ unsafe extern "system" fn flyout_wndproc(
             if wparam.0 == 0 {
                 SUBCLASS.with(|s| {
                     if let Some(c) = s.borrow().as_ref() {
-                        (c.on_hide)();
+                        let now = now_ms();
+                        if now.saturating_sub(c.last_hide_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
+                            c.last_hide_ms.set(now);
+                            tracing::info!("focus_lost (app deactivate): hiding flyout");
+                            (c.on_hide)();
+                        }
                     }
                 });
             }

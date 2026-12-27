@@ -528,6 +528,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     // Первичная загрузка мониторов.
     let monitors = rt.block_on(worker.list_monitors())?;
+    tracing::info!(count = monitors.len(), "initial monitor scan at UI startup");
+    for m in &monitors {
+        tracing::info!(
+            name = %m.name,
+            backend = ?m.backend_kind,
+            brightness = m.current_brightness,
+            "initial scan monitor"
+        );
+    }
     rebuild_items(
         &mut items.lock().unwrap_or_else(|p| p.into_inner()),
         &monitors,
@@ -949,8 +958,9 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
-            let mica = win_native::apply_flyout_backdrop(hwnd);
-            flyout.set_mica(mica);
+            // Временно: сплошной фон Palette.surface-flyout (без Mica/Acrylic и
+            // прозрачности) — чтобы flyout не был «чёрным квадратиком» до отрисовки.
+            flyout.set_mica(false);
             win_native::make_flyout_toolwindow_topmost(hwnd);
             let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
                 let flyout_weak = flyout.as_weak();
@@ -958,6 +968,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     let fw = flyout_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(f) = fw.upgrade() {
+                            tracing::info!("flyout_hide: hidden via focus loss");
                             let _ = f.window().hide();
                         }
                     });
@@ -986,20 +997,20 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     if let Some(f) = fw.upgrade() {
                         let win = f.window();
                         if win.is_visible() {
+                            tracing::info!("flyout_hide: toggled hidden");
                             let _ = win.hide();
                         } else {
                             let scale = win.scale_factor();
-                            let size = win.size();
-                            let w = (size.width as f32 / scale) as i32;
-                            let h = (size.height as f32 / scale) as i32;
-                            if let Some((x, y)) =
-                                win_native::flyout_position_near_taskbar(scale, w, h)
-                            {
-                                let _ = win.set_position(slint::WindowPosition::Logical(
-                                    slint::LogicalPosition::new(x as f32, y as f32),
-                                ));
-                            }
+                            let psize = win.size(); // PhysicalSize — уже в физических пикселях.
+                            let phys_w = psize.width as i32;
+                            let phys_h = psize.height as i32;
                             let _ = win.show();
+                            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                                let (x, y) =
+                                    win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
+                                win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
+                            }
+                            tracing::info!(scale, phys_w, phys_h, "flyout_show: toggled shown");
                         }
                     }
                 });
@@ -1026,10 +1037,63 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
             let _ = slint::quit_event_loop();
         });
+        // Пункт меню Settings: показать окно настроек.
+        let on_settings: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let settings_weak = settings.as_weak();
+            move || {
+                let sw = settings_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(s) = sw.upgrade() {
+                        tracing::info!("tray menu: show settings");
+                        let _ = s.window().show();
+                    }
+                });
+            }
+        });
+        // Пункт меню Rescan: пересканировать мониторы + обновить flyout.
+        let on_rescan: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let worker_r = worker.clone();
+            let items_r = items.clone();
+            let refresh_r = refresh.clone();
+            let cfg_r = cfg.clone();
+            let handle_r = handle.clone();
+            let flyout_weak = flyout.as_weak();
+            move || {
+                let worker = worker_r.clone();
+                let items = items_r.clone();
+                let refresh = refresh_r.clone();
+                let cfg_snap = cfg_r.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let fw = flyout_weak.clone();
+                let handle = handle_r.clone();
+                handle.spawn(async move {
+                    let result = worker.list_monitors().await;
+                    let _ = slint::invoke_from_event_loop(move || match result {
+                        Ok(monitors) => {
+                            rebuild_items(
+                                &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+                                &monitors,
+                                &cfg_snap,
+                            );
+                            refresh();
+                            if let Some(f) = fw.upgrade() {
+                                f.set_status_text(
+                                    format!("Found {} displays", monitors.len()).into(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "tray rescan failed");
+                        }
+                    });
+                });
+            }
+        });
         let _tray_handle = monitor_core::windows::tray::spawn(
             backend.clone(),
             handle_tray,
             on_toggle,
+            on_settings,
+            on_rescan,
             on_change_tray,
             on_exit,
         );
@@ -1043,28 +1107,60 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         write_panic_to_log(info);
     }));
 
-    // Windows: сразу показываем Flyout у панели задач для визуальной проверки UI;
-    // клик по иконке трея переключает его. --mock — превью с окном.
+    // Закрытие окна (крестик/Esc) — скрывать, а не завершать процесс; реальный
+    // выход только через Quit в меню трея.
+    {
+        let fw = flyout.as_weak();
+        flyout.window().on_close_requested(move || {
+            tracing::info!("flyout close requested -> hide");
+            let _ = fw.upgrade().map(|f| f.window().hide());
+            slint::CloseRequestResponse::HideWindow
+        });
+        let sw = settings.as_weak();
+        settings.window().on_close_requested(move || {
+            tracing::info!("settings close requested -> hide");
+            let _ = sw.upgrade().map(|s| s.window().hide());
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    // Первый показ flyout: таймер внутри event loop (100 мс), чтобы winit успел
+    // завершить начальную раскладку и размер окна был реальным (не 0×0).
     #[cfg(target_os = "windows")]
     {
-        let win = flyout.window();
-        let scale = win.scale_factor();
-        let size = win.size();
-        let w = (size.width as f32 / scale) as i32;
-        let h = (size.height as f32 / scale) as i32;
-        if let Some((x, y)) = win_native::flyout_position_near_taskbar(scale, w, h) {
-            let _ = win.set_position(slint::WindowPosition::Logical(slint::LogicalPosition::new(
-                x as f32, y as f32,
-            )));
-        }
-        win.show()?;
-        tracing::info!("flyout shown near taskbar on startup");
+        let flyout_timer = flyout.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            slint::Timer::single_shot(std::time::Duration::from_millis(100), move || {
+                if let Some(f) = flyout_timer.upgrade() {
+                    let win = f.window();
+                    let scale = win.scale_factor();
+                    let psize = win.size(); // PhysicalSize — уже в физических пикселях.
+                    let phys_w = psize.width as i32;
+                    let phys_h = psize.height as i32;
+                    if let Err(e) = win.show() {
+                        tracing::error!(error = %e, "flyout show failed");
+                        return;
+                    }
+                    if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                        let (x, y) = win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
+                        win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
+                    }
+                    tracing::info!(
+                        scale,
+                        phys_w,
+                        phys_h,
+                        "flyout shown near taskbar on startup"
+                    );
+                }
+            });
+        });
     }
     #[cfg(not(target_os = "windows"))]
     flyout.show()?;
 
     tracing::info!("entering event loop");
-    slint::run_event_loop()?;
+    slint::run_event_loop_until_quit()?;
+    tracing::info!("event loop exited: quit requested (tray Quit / quit_event_loop)");
 
     // Грациф-завершение: остановить задачи воркера.
     handle.block_on(worker.shutdown());

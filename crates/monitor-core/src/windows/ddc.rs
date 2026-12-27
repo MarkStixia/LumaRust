@@ -37,6 +37,24 @@ impl PhysicalMonitors {
         Ok(Self { inner: buf })
     }
 
+    /// `acquire` с ретраями: DDC/CI-ответы часто транзиентны (монитор занят, кабель).
+    /// Две попытки с паузой ~50 мс.
+    pub unsafe fn acquire_with_retry(hmonitor: HMONITOR) -> windows::core::Result<Self> {
+        let mut last = None;
+        for attempt in 0..2 {
+            match Self::acquire(hmonitor) {
+                Ok(p) => return Ok(p),
+                Err(e) => {
+                    last = Some(e);
+                    if attempt == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| win32_error(31)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
@@ -86,34 +104,64 @@ pub struct DdcCiMonitor {
 
 /// Перечислить все DDC/CI-мониторы системы.
 ///
-/// Для каждого `HMONITOR` obtains физические мониторы и пробует прочитать VCP 0x10;
-/// мониторы без ответа DDC/CI (например внутренняя панель eDP) пропускаются.
+/// Для каждого `HMONITOR` obtains физические мониторы и пробует прочитать VCP 0x10
+/// (с ретраями); мониторы без ответа DDC/CI (внутренняя панель eDP, DP-монитор без
+/// MCCS) пропускаются — их позже покроет `[SW]`-фолбэк в `list_monitors_with_overlay`.
 pub unsafe fn enumerate() -> windows::core::Result<Vec<DdcCiMonitor>> {
-    // DisplayConfig может не ответить — не фатально, id тогда строится по описанию.
+    // DisplayConfig может не ответить — не фатально, id тогда строится по sz_device/описанию.
     let displays = super::display::enumerate_displays().unwrap_or_default();
     let handles = super::display::enumerate_monitor_handles();
     let mut out = Vec::new();
     for hmonitor in handles {
-        let phys = match PhysicalMonitors::acquire(hmonitor) {
+        // szDevice (`\\.\DISPLAY1`) — стабильный ключ из EnumDisplayMonitors, даже
+        // когда QueryDisplayConfig не ответил.
+        let sz_device = super::display::monitor_info_ex(hmonitor)
+            .map(|(name, _)| name)
+            .unwrap_or_default();
+        let phys = match PhysicalMonitors::acquire_with_retry(hmonitor) {
             Ok(p) => p,
-            Err(_) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    device = %sz_device,
+                    error = %e,
+                    "GetPhysicalMonitorsFromHMONITOR failed (no DDC/CI)"
+                );
+                continue;
+            }
         };
         if phys.is_empty() {
+            tracing::warn!(device = %sz_device, "GetPhysicalMonitorsFromHMONITOR returned no monitors");
             continue;
         }
         let handle = phys.first_handle();
-        let (current, max) = match get_vcp(handle, BRIGHTNESS_VCP) {
+        let (current, max) = match get_vcp_with_retry(handle, BRIGHTNESS_VCP) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    device = %sz_device,
+                    error = %e,
+                    "GetVCPFeatureAndVCPFeatureReply(0x10) failed (no DDC/CI brightness)"
+                );
+                continue;
+            }
         };
         let description = phys.description();
         let entry = displays
             .iter()
             .find(|d| friendly_match(&d.friendly_name, &description));
-        let id = match entry {
-            Some(d) => format!("ddcci|{}", d.device_path),
-            None => format!("ddcci|{}", description),
+        // id по sz_device (стабильно), иначе по описанию физического монитора.
+        let id = if !sz_device.is_empty() {
+            format!("ddcci|{}", sz_device)
+        } else {
+            format!("ddcci|{}", description)
         };
+        tracing::info!(
+            device = %sz_device,
+            description = %description,
+            current,
+            max,
+            "DDC/CI monitor detected"
+        );
         out.push(DdcCiMonitor {
             id,
             phys,
@@ -125,6 +173,23 @@ pub unsafe fn enumerate() -> windows::core::Result<Vec<DdcCiMonitor>> {
         });
     }
     Ok(out)
+}
+
+/// `get_vcp` с ретраями: две попытки с паузой ~50 мс (DDC/CIoften транзиентен).
+unsafe fn get_vcp_with_retry(handle: HANDLE, code: u8) -> windows::core::Result<(u32, u32)> {
+    let mut last = None;
+    for attempt in 0..2 {
+        match get_vcp(handle, code) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last = Some(e);
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| win32_error(31)))
 }
 
 /// Прочитать значение VCP-кода (текущее + максимум).

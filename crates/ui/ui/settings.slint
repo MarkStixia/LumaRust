@@ -208,6 +208,8 @@ export component Flyout inherits Window {
     palette := Palette { theme: root.theme; }
 
     title: "LumaRust";
+    // Фиксированные размеры: flyout не должен схлопываться в 0×0 до первой отрисовки.
+    // (Slint не позволяет width+min-width и height+min-height одновременно.)
     width: 360px;
     height: 480px;
     no-frame: true;
@@ -215,7 +217,9 @@ export component Flyout inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: root.mica ? transparent : palette.surface-flyout;
+        // Временно сплошной фон (без прозрачности/Mica) — чтобы flyout не был
+        // чёрным квадратиком, пока DWM-backdrop не подтверждён на реальном железе.
+        background: palette.surface-flyout;
 
         VerticalBox {
             padding: 12px;

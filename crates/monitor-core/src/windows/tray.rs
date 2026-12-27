@@ -20,9 +20,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassExW,
-    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, WM_APP,
-    WM_COMMAND, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
-    WNDCLASS_STYLES, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR,
+    MF_STRING, MSG, TPM_BOTTOMALIGN, WM_APP, WM_COMMAND, WM_ENDSESSION, WM_LBUTTONUP, WM_RBUTTONUP,
+    WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const CLASS_NAME: &str = "LumaRustTray";
@@ -33,16 +33,19 @@ const TRAY_ID: u32 = 1;
 
 // Id пунктов контекстного меню.
 const MENU_TOGGLE: usize = 1;
-const MENU_BRIGHTNESS_UP: usize = 2;
-const MENU_BRIGHTNESS_DOWN: usize = 3;
-const MENU_RESET: usize = 4;
-const MENU_EXIT: usize = 5;
+const MENU_SETTINGS: usize = 2;
+const MENU_RESCAN: usize = 3;
+const MENU_EXIT: usize = 4;
 
 struct Ctx {
     backend: Arc<dyn MonitorBackend>,
     handle: Handle,
     /// Клик по иконке трея: показать/скрыть flyout.
     on_toggle: Arc<dyn Fn() + Send + Sync>,
+    /// Пункт меню Settings: открыть окно настроек.
+    on_settings: Arc<dyn Fn() + Send + Sync>,
+    /// Пункт меню Rescan: пересканировать мониторы + обновить UI.
+    on_rescan: Arc<dyn Fn() + Send + Sync>,
     /// Яркость изменилась вне UI (hotkey/меню) — обновить flyout.
     on_change: Arc<dyn Fn() + Send + Sync>,
     /// Пункт меню Exit: завершить приложение целиком.
@@ -58,6 +61,8 @@ pub fn spawn(
     backend: Arc<dyn MonitorBackend>,
     handle: Handle,
     on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_settings: Arc<dyn Fn() + Send + Sync>,
+    on_rescan: Arc<dyn Fn() + Send + Sync>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_exit: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -66,7 +71,15 @@ pub fn spawn(
         .spawn(move || {
             // SAFETY: весь Win32-код трея изолирован здесь, на выделенном потоке.
             unsafe {
-                run_tray_thread(backend, handle, on_toggle, on_change, on_exit);
+                run_tray_thread(
+                    backend,
+                    handle,
+                    on_toggle,
+                    on_settings,
+                    on_rescan,
+                    on_change,
+                    on_exit,
+                );
             }
         })
         .ok()
@@ -160,6 +173,8 @@ unsafe fn run_tray_thread(
     backend: Arc<dyn MonitorBackend>,
     handle: Handle,
     on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_settings: Arc<dyn Fn() + Send + Sync>,
+    on_rescan: Arc<dyn Fn() + Send + Sync>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_exit: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -205,6 +220,8 @@ unsafe fn run_tray_thread(
             backend,
             handle,
             on_toggle,
+            on_settings,
+            on_rescan,
             on_change,
             on_exit,
         })
@@ -246,14 +263,16 @@ unsafe extern "system" fn tray_wndproc(
         TRAY_CALLBACK => {
             // lParam содержит событие мыши (WM_RBUTTONUP / WM_LBUTTONUP / ...).
             let event = lparam.0 as u32;
-            if matches!(event, WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
-                // ЛКМ — показать/скрыть flyout.
+            // Только ЛКМ + отпускание: дабл-клик и нажатие ЛКМ игнорируем.
+            if event == WM_LBUTTONUP {
+                tracing::info!("tray_click: left button up -> toggle flyout");
                 CTX.with(|cell| {
                     if let Some(c) = cell.borrow().as_ref() {
                         (c.on_toggle)();
                     }
                 });
             } else if event == WM_RBUTTONUP {
+                tracing::info!("tray_click: right button up -> show context menu");
                 show_menu(hwnd);
             }
             return LRESULT(0);
@@ -264,22 +283,27 @@ unsafe extern "system" fn tray_wndproc(
                 if let Some(c) = cell.borrow().as_ref() {
                     let backend = c.backend.clone();
                     let handle = c.handle.clone();
-                    let on_change = c.on_change.clone();
                     match id {
-                        MENU_TOGGLE => (c.on_toggle)(),
-                        MENU_BRIGHTNESS_UP => {
-                            handle.block_on(super::adjust_all(&backend, 5));
-                            on_change();
+                        MENU_TOGGLE => {
+                            tracing::info!("menu_click: Toggle Flyout");
+                            (c.on_toggle)();
                         }
-                        MENU_BRIGHTNESS_DOWN => {
-                            handle.block_on(super::adjust_all(&backend, -5));
-                            on_change();
+                        MENU_SETTINGS => {
+                            tracing::info!("menu_click: Settings");
+                            (c.on_settings)();
                         }
-                        MENU_RESET => {
-                            backend.reset_software();
-                            on_change();
+                        MENU_RESCAN => {
+                            tracing::info!("menu_click: Rescan");
+                            let count = handle.block_on(async move {
+                                backend.list_monitors().await.map(|m| m.len()).unwrap_or(0)
+                            });
+                            tracing::info!(count, "tray rescan: monitors found");
+                            (c.on_rescan)();
+                            (c.on_change)();
                         }
                         MENU_EXIT => {
+                            tracing::info!("menu_click: Quit");
+                            backend.reset_software();
                             (c.on_exit)();
                             PostQuitMessage(0);
                         }
@@ -301,29 +325,15 @@ unsafe fn show_menu(hwnd: HWND) {
     if menu.0.is_null() {
         return;
     }
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_TOGGLE,
-        &BSTR::from("Show / hide LumaRust"),
-    );
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_BRIGHTNESS_UP,
-        &BSTR::from("Increase brightness"),
-    );
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_BRIGHTNESS_DOWN,
-        &BSTR::from("Decrease brightness"),
-    );
-    let _ = AppendMenuW(menu, MF_STRING, MENU_RESET, &BSTR::from("Emergency reset"));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, &BSTR::from("Exit"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, &BSTR::from("Toggle Flyout"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &BSTR::from("Settings"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, &BSTR::from("Rescan"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, &BSTR::from(""));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, &BSTR::from("Quit"));
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
     let _ = DestroyMenu(menu);
 }
