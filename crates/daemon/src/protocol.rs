@@ -25,6 +25,8 @@ pub enum Request {
     VcpSet { id: String, code: u8, value: u8 },
     /// Установить яркость встроенной панели (первый WMI-монитор).
     Panel { value: u8 },
+    /// Аварийный сброс программного затемнения: скрыть оверлеи, восстановить gamma LUT.
+    ResetSoftware,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

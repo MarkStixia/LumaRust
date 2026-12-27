@@ -24,6 +24,12 @@ type GammaRamp = [u16; 768];
 /// RAII-обёртка HDC: `DeleteDC` при Drop.
 struct GdiHdc(HDC);
 
+// SAFETY: GDI HDC (device context) не thread-affine (в отличие от HWND) и может
+// использоваться с другого потока; создаётся на spawn_blocking-потоке, читается под Mutex.
+unsafe impl Send for GdiHdc {}
+// SAFETY: см. Send — состояние gamma защищено Mutex.
+unsafe impl Sync for GdiHdc {}
+
 impl Drop for GdiHdc {
     fn drop(&mut self) {
         // SAFETY: DeleteDC освобождает device context.
@@ -68,6 +74,14 @@ impl GammaBackend {
             }
         }
         Self { states }
+    }
+
+    /// Есть ли gamma-состояние (DC + сохранённая LUT) для данного устройства.
+    pub fn is_configured(&self, device: &str) -> bool {
+        self.states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(device)
     }
 
     /// Установить яркость через gamma ramp. Возвращает false при отказе

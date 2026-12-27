@@ -200,6 +200,10 @@ async fn dispatch(backend: &Arc<dyn MonitorBackend>, req: Request) -> Response {
                 },
             }
         }
+        Request::ResetSoftware => {
+            backend.reset_software();
+            Response::Ok
+        }
     }
 }
 

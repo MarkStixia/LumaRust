@@ -4,6 +4,9 @@
 //! в `tokio::task::spawn_blocking`, чтобы не блокировать async-рантайм. Unsafe-участок
 //! минимален и сосредоточен в тонких RAII-обёртках.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
 use tokio::task;
 
@@ -19,13 +22,71 @@ mod wmi;
 pub use gamma::GammaBackend;
 pub use overlay::{OverlayCmd, OverlayManager};
 
-/// Бэкенд поверх реальных Win32-вызовов (DDC/CI + WMI + SDR white level).
-#[derive(Debug, Default)]
-pub struct WindowsBackend;
+/// Бэкенд поверх реальных Win32-вызовов (DDC/CI + WMI + SDR white level +
+/// программное затемнение: overlay / gamma ramp).
+pub struct WindowsBackend {
+    /// Программные оверлеи (выделенный Win32-поток с message loop).
+    overlay: Arc<OverlayManager>,
+    /// Gamma ramp (SetDeviceGammaRamp, SDR only) per-monitor.
+    gamma: Arc<GammaBackend>,
+    /// Мониторы с включённым gamma ramp (device_path `\\.\DISPLAYn` или полный id).
+    gamma_devices: HashSet<String>,
+    /// Sub-Zero: при яркости 0 дополнительно затемняем оверлеем ниже аппаратного 0%.
+    sub_zero: bool,
+    /// Кэш яркости программных оверлеев (аппаратно не читается).
+    software_brightness: Arc<Mutex<HashMap<String, u8>>>,
+}
+
+impl std::fmt::Debug for WindowsBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsBackend")
+            .field("sub_zero", &self.sub_zero)
+            .field("gamma_devices", &self.gamma_devices)
+            .finish_non_exhaustive()
+    }
+}
 
 impl WindowsBackend {
     pub fn new() -> Self {
-        Self
+        Self {
+            overlay: Arc::new(OverlayManager::new()),
+            gamma: Arc::new(GammaBackend::new()),
+            gamma_devices: HashSet::new(),
+            sub_zero: false,
+            software_brightness: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Включить gamma ramp для мониторов из конфига (id или device_path).
+    pub fn set_gamma_devices(&mut self, devices: HashSet<String>) {
+        self.gamma_devices = devices;
+    }
+
+    /// Включить/выключить sub-zero затемнение.
+    pub fn set_sub_zero(&mut self, on: bool) {
+        self.sub_zero = on;
+    }
+
+    fn cached_brightness(&self, id: &str) -> Option<u8> {
+        self.software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    fn cache_brightness(&self, id: &str, value: u8) {
+        self.software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_owned(), value);
+    }
+
+    fn cached_brightness_map(&self) -> HashMap<String, u8> {
+        self.software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -171,6 +232,65 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
     Ok(result)
 }
 
+/// Список мониторов + программные оверлеи для дисплеев без аппаратного управления.
+fn list_monitors_with_overlay(
+    cache: HashMap<String, u8>,
+) -> Result<Vec<MonitorInfo>, BackendError> {
+    let mut result = list_monitors_blocking()?;
+
+    // Аппаратные device_path, уже покрытые DDC/CI / WMI / SDR.
+    let hardware_paths: HashSet<String> = result
+        .iter()
+        .filter_map(|m| m.id.0.split_once('|').map(|(_, d)| d.to_owned()))
+        .collect();
+
+    let wmi_list = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
+    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
+
+    for d in displays {
+        if hardware_paths.contains(&d.device_path) {
+            continue;
+        }
+        if wmi_covers(&d.device_path, &wmi_list) {
+            continue;
+        }
+        let id = format!("overlay|{}", d.device_path);
+        let name = if !d.friendly_name.is_empty() {
+            d.friendly_name.clone()
+        } else {
+            d.device_path.clone()
+        };
+        result.push(MonitorInfo {
+            id: MonitorId::new(id.clone()),
+            name,
+            connection: ConnectionType::Overlay,
+            range: BrightnessRange { min: 0, max: 100 },
+            current_brightness: cache.get(&id).copied().unwrap_or(100),
+            supported_vcp_codes: vec![],
+            needs_normalization: false,
+            backend_kind: BackendKind::SoftwareOverlay,
+        });
+    }
+
+    Ok(result)
+}
+
+/// Эвристика: WMI-панель покрывает данный дисплей (иначе — добавляем overlay).
+/// InstanceName WMI обычно содержит идентификатор дисплея (например `DISPLAY1`).
+fn wmi_covers(device_path: &str, wmi_list: &[wmi::WmiMonitor]) -> bool {
+    let tail = device_path
+        .rsplit('\\')
+        .next()
+        .unwrap_or(device_path)
+        .to_uppercase();
+    if tail.is_empty() {
+        return false;
+    }
+    wmi_list
+        .iter()
+        .any(|w| w.instance_name.to_uppercase().contains(&tail))
+}
+
 /// Имя встроенной панели из WMI InstanceName (выцепляем сегмент с моделью).
 fn wmi_display_name(instance_name: &str) -> String {
     instance_name
@@ -291,13 +411,18 @@ fn set_vcp_blocking(id: &str, code: u8, value: u8) -> Result<(), BackendError> {
 #[async_trait]
 impl MonitorBackend for WindowsBackend {
     async fn list_monitors(&self) -> Result<Vec<MonitorInfo>, BackendError> {
-        task::spawn_blocking(list_monitors_blocking)
+        let cache = self.cached_brightness_map();
+        task::spawn_blocking(move || list_monitors_with_overlay(cache))
             .await
             .map_err(|e| BackendError::Io(e.to_string()))?
     }
 
     async fn get_brightness(&self, id: &MonitorId) -> Result<u8, BackendError> {
         let id = id.0.clone();
+        if id.starts_with("overlay|") {
+            // Программный оверлей: яркость из кэша (аппаратно не читается).
+            return Ok(self.cached_brightness(&id).unwrap_or(100));
+        }
         task::spawn_blocking(move || get_brightness_blocking(&id))
             .await
             .map_err(|e| BackendError::Io(e.to_string()))?
@@ -305,13 +430,61 @@ impl MonitorBackend for WindowsBackend {
 
     async fn set_brightness(&self, id: &MonitorId, value: u8) -> Result<(), BackendError> {
         let id = id.0.clone();
-        task::spawn_blocking(move || set_brightness_blocking(&id, value))
+
+        // Чисто программный оверлей-монитор.
+        if id.starts_with("overlay|") {
+            self.overlay
+                .set_brightness(&MonitorId::new(id.clone()), value);
+            self.cache_brightness(&id, value);
+            return Ok(());
+        }
+
+        // Аппаратный монитор: device_path — часть id после первого '|'.
+        let device = id
+            .rsplit_once('|')
+            .map(|(_, d)| d.to_owned())
+            .unwrap_or_default();
+
+        // Gamma ramp (опция per-monitor) — вместо оверлея, если включена.
+        if self.gamma_devices.contains(&device) || self.gamma_devices.contains(&id) {
+            let gamma = self.gamma.clone();
+            let dev = device.clone();
+            let ok = task::spawn_blocking(move || gamma.set_brightness(&dev, value))
+                .await
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            if ok {
+                self.cache_brightness(&id, value);
+                return Ok(());
+            }
+            tracing::warn!(device = %device, "gamma ramp rejected (HDR/heavy dim), falling back to overlay");
+            self.overlay
+                .set_brightness(&MonitorId::new(id.clone()), value);
+            self.cache_brightness(&id, value);
+            return Ok(());
+        }
+
+        // Аппаратный путь: DDC/CI / WMI / SDR white level.
+        let id_for_task = id.clone();
+        let res = task::spawn_blocking(move || set_brightness_blocking(&id_for_task, value))
             .await
-            .map_err(|e| BackendError::Io(e.to_string()))?
+            .map_err(|e| BackendError::Io(e.to_string()))?;
+        res?;
+
+        // Sub-Zero: при яркости 0 дополнительно затемняем оверлеем ниже аппаратного 0%.
+        if self.sub_zero && value == 0 {
+            let overlay_id = MonitorId::new(format!("overlay|{device}"));
+            self.overlay.set_brightness(&overlay_id, 0);
+        }
+
+        self.cache_brightness(&id, value);
+        Ok(())
     }
 
     async fn get_vcp(&self, id: &MonitorId, code: u8) -> Result<u8, BackendError> {
         let id = id.0.clone();
+        if id.starts_with("overlay|") {
+            return Err(BackendError::Unsupported(id));
+        }
         task::spawn_blocking(move || get_vcp_blocking(&id, code))
             .await
             .map_err(|e| BackendError::Io(e.to_string()))?
@@ -319,12 +492,27 @@ impl MonitorBackend for WindowsBackend {
 
     async fn set_vcp(&self, id: &MonitorId, code: u8, value: u8) -> Result<(), BackendError> {
         let id = id.0.clone();
+        if id.starts_with("overlay|") {
+            return Err(BackendError::Unsupported(id));
+        }
         task::spawn_blocking(move || set_vcp_blocking(&id, code, value))
             .await
             .map_err(|e| BackendError::Io(e.to_string()))?
     }
 
     fn release(&self) {
-        // Все handle физических мониторов освобождены RAII-дропом PhysicalMonitors.
+        // Оверлеи уничтожаются дропом OverlayManager; LUT восстанавливается дропом GammaBackend.
+    }
+
+    fn reset_software(&self) {
+        self.overlay.reset_all();
+        self.gamma.restore_all();
+        let mut map = self
+            .software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for v in map.values_mut() {
+            *v = 100;
+        }
     }
 }

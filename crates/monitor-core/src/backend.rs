@@ -51,4 +51,9 @@ pub trait MonitorBackend: Send + Sync {
 
     /// Освободить платформенные ресурсы (handles физических мониторов, WMI-перечисление).
     fn release(&self);
+
+    /// Аварийный сброс программного затемнения: скрыть все оверлеи (alpha 0)
+    /// и восстановить исходную gamma LUT всех мониторов. Вызывается по
+    /// `--reset-software` / hotkey Ctrl+Alt+Shift+0 / Ctrl+C / panic hook.
+    fn reset_software(&self);
 }

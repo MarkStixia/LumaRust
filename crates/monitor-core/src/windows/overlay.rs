@@ -22,11 +22,14 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetStockObject, BLACK_BRUSH, HBRUSH, MONITORINFOEXW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
     SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE,
-    SW_HIDE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    SW_HIDE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
     WM_POWERBROADCAST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -41,6 +44,10 @@ const HIDDEN_NAME: &str = "LumaRustHidden";
 const WM_APP_CMD: u32 = WM_APP + 1;
 /// Жёсткий кламп alpha оверлея: 217 ≈ 85% (больше — экран уходит в полную черноту).
 const MAX_ALPHA: u8 = 217;
+/// Id глобального hotkey аварийного сброса (Ctrl+Alt+Shift+0).
+const HOTKEY_ID: i32 = 1;
+/// Виртуальный код клавиши `0` (основная клавиатура).
+const RESET_VK: u32 = 0x30;
 
 /// Команды из async-части (daemon) в выделенный Win32-поток.
 pub enum OverlayCmd {
@@ -56,11 +63,13 @@ pub enum OverlayCmd {
     Recompute,
     /// Завершить поток (WM_QUIT).
     Shutdown,
+    /// Аварийный сброс: скрыть все оверлеи и обнулить alpha.
+    ResetAll,
 }
 
 /// HWND-обёртка с unsafe Send/Sync: нужна, чтобы `Runtime` (со статическим Mutex)
 /// был Send. Все вызовы Win32 идут на одном выделенном потоке, поэтому гонки нет.
-struct SyncHwnd(HWND);
+pub(crate) struct SyncHwnd(HWND);
 // SAFETY: HWND используется только на выделенном Win32-потоке; кросс-поток только через канал.
 unsafe impl Send for SyncHwnd {}
 // SAFETY: см. Send — состояние читается/пишется под Mutex на одном потоке.
@@ -84,7 +93,7 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 /// Менеджер оверлеев: асинхронная ручка поверх выделенного Win32-потока.
 pub struct OverlayManager {
     cmd_tx: mpsc::Sender<OverlayCmd>,
-    hidden_hwnd: HWND,
+    hidden: SyncHwnd,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -102,10 +111,10 @@ impl OverlayManager {
             }
         });
         // Поток отправляет hidden_hwnd как isize после инициализации; при сбое — null HWND.
-        let hidden_hwnd = HWND(hwnd_rx.recv().unwrap_or(0) as *mut std::ffi::c_void);
+        let hidden = SyncHwnd(HWND(hwnd_rx.recv().unwrap_or(0) as *mut std::ffi::c_void));
         Self {
             cmd_tx,
-            hidden_hwnd,
+            hidden,
             thread: Some(thread),
         }
     }
@@ -115,7 +124,7 @@ impl OverlayManager {
         let _ = self.cmd_tx.send(cmd);
         // SAFETY: PostMessageW потокобезопасен; пробуждение GetMessageW выделенного потока.
         unsafe {
-            let _ = PostMessageW(Some(self.hidden_hwnd), WM_APP_CMD, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(self.hidden.0), WM_APP_CMD, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -143,6 +152,11 @@ impl OverlayManager {
 
     pub fn recompute(&self) {
         self.send(OverlayCmd::Recompute);
+    }
+
+    /// Аварийный сброс: скрыть все оверлеи и обнулить alpha.
+    pub fn reset_all(&self) {
+        self.send(OverlayCmd::ResetAll);
     }
 
     pub fn shutdown(&self) {
@@ -233,6 +247,15 @@ unsafe fn run_overlay_thread(cmd_rx: mpsc::Receiver<OverlayCmd>, hwnd_tx: mpsc::
     .unwrap_or_default();
     let _ = ShowWindow(hidden, SW_HIDE);
 
+    // Глобальный hotkey аварийного сброса: Ctrl+Alt+Shift+0. Привязан к hidden-окну
+    // этого же потока, поэтому WM_HOTKEY придёт в его message loop.
+    let _ = RegisterHotKey(
+        Some(hidden),
+        HOTKEY_ID,
+        MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+        RESET_VK,
+    );
+
     let _ = RUNTIME.set(Mutex::new(Runtime {
         overlays: HashMap::new(),
         cmd_rx,
@@ -277,6 +300,8 @@ unsafe extern "system" fn overlay_wndproc(
             WM_APP_CMD => apply_commands(&mut rt),
             // Пересчёт rect оверлеев при смене конфигурации дисплеев / DPI.
             WM_DISPLAYCHANGE | WM_POWERBROADCAST => recompute_all(&mut rt),
+            // Аварийный сброс по глобальному hotkey Ctrl+Alt+Shift+0.
+            WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => reset_overlays(&mut rt),
             WM_ENDSESSION => {
                 // Сессия завершается: корректно выходим из message loop.
                 PostQuitMessage(0);
@@ -324,7 +349,16 @@ unsafe fn apply_commands(rt: &mut Runtime) {
             }
             OverlayCmd::Recompute => recompute_all(rt),
             OverlayCmd::Shutdown => PostQuitMessage(0),
+            OverlayCmd::ResetAll => reset_overlays(rt),
         }
+    }
+}
+
+/// Скрыть все оверлеи и обнулить alpha (аварийный сброс: hotkey / ResetAll).
+unsafe fn reset_overlays(rt: &mut Runtime) {
+    for win in rt.overlays.values() {
+        let _ = SetLayeredWindowAttributes(win.hwnd.0, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(win.hwnd.0, SW_HIDE);
     }
 }
 

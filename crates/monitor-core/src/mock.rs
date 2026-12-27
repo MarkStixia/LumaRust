@@ -249,6 +249,23 @@ impl MonitorBackend for MockBackend {
     fn release(&self) {
         tracing::debug!("mock backend released");
     }
+
+    fn reset_software(&self) {
+        let mut state = self.lock();
+        // Скрыть все оверлеи (alpha 0) и вернуть яркость overlay-мониторов к 100%.
+        for id in state.overlay_alpha.keys().cloned().collect::<Vec<_>>() {
+            state.overlay_alpha.insert(id, 0);
+        }
+        let overlay_ids: Vec<MonitorId> = state
+            .monitors
+            .iter()
+            .filter(|m| m.backend_kind == BackendKind::SoftwareOverlay)
+            .map(|m| m.id.clone())
+            .collect();
+        for id in overlay_ids {
+            state.brightness.insert(id, 100);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +306,18 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn reset_software_hides_overlays() {
+        let backend = fast();
+        let overlay_id = MonitorId::new(r"overlay|\\.\DISPLAY3\Virtual Secondary Display");
+        backend.set_brightness(&overlay_id, 0).await.unwrap();
+        assert_eq!(backend.overlay_alpha(&overlay_id), 217);
+        backend.reset_software();
+        // После сброса оверлей скрыт (alpha 0), яркость overlay-монитора = 100%.
+        assert_eq!(backend.overlay_alpha(&overlay_id), 0);
+        assert_eq!(backend.get_brightness(&overlay_id).await.unwrap(), 100);
     }
 
     #[tokio::test]

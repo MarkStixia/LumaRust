@@ -36,6 +36,10 @@ enum Cmd {
     VcpSet { id: String, code: String, value: u8 },
     /// Установить яркость встроенной панели (WMI).
     Panel { value: u8 },
+    /// Аварийный сброс программного затемнения (скрыть оверлеи, восстановить gamma LUT).
+    Reset,
+    /// Проверить живость daemon.
+    Ping,
 }
 
 #[tokio::main]
@@ -56,6 +60,8 @@ async fn main() -> anyhow::Result<()> {
             value,
         },
         Cmd::Panel { value } => Request::Panel { value },
+        Cmd::Reset => Request::ResetSoftware,
+        Cmd::Ping => Request::Ping,
     };
 
     let resp = ipc::request(&req).await?;
