@@ -22,14 +22,16 @@ use super::{wide_to_string, win32_error};
 /// В крейте `windows` 0.101 константа отсутствует — определяем вручную.
 pub const SDR_WHITE_LEVEL_SET: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(-17);
 
-/// Структура запроса `SET_SDR_WHITE_LEVEL`: header + `finalValue` (целевой SDR white level в нитах).
+/// Структура запроса `SET_SDR_WHITE_LEVEL` (28 байт с выравниванием):
+/// header (20) + `sdr_white_level: u32` (ните, диапазон 1000..=6000) + `final_value: u8` (0..=255).
 ///
 /// Отличается от GET-варианта `DISPLAYCONFIG_SDR_WHITE_LEVEL` (поле `SDRWhiteLevel`):
-/// драйвер читает целевое значение из `finalValue`, расположенного сразу за header.
+/// драйвер читает целевое значение из `sdr_white_level`/`finalValue` сразу за header.
 #[repr(C)]
 pub struct DisplayConfigSetSdrWhiteLevel {
     pub header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    pub final_value: u32,
+    pub sdr_white_level: u32,
+    pub final_value: u8,
 }
 
 /// Активный вывод/монитор из `QueryDisplayConfig`.
@@ -130,6 +132,8 @@ pub unsafe fn get_sdr_white_level(entry: &DisplayEntry) -> windows::core::Result
 /// Записать SDR white level. Для HDR-панели обычно требует предварительно
 /// включённый advanced color state (`SET_ADVANCED_COLOR_STATE`).
 pub unsafe fn set_sdr_white_level(entry: &DisplayEntry, level: u32) -> windows::core::Result<()> {
+    // SDR white level в нитах; драйвер принимает диапазон 1000..=6000.
+    let clamped = level.clamp(1000, 6000);
     let info = DisplayConfigSetSdrWhiteLevel {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: SDR_WHITE_LEVEL_SET,
@@ -137,7 +141,9 @@ pub unsafe fn set_sdr_white_level(entry: &DisplayEntry, level: u32) -> windows::
             adapterId: entry.adapter_luid,
             id: entry.target_id,
         },
-        final_value: level,
+        sdr_white_level: clamped,
+        // final_value — целевое значение в 0..=255 (линейно поверх 1000..=6000 нит).
+        final_value: ((clamped - 1000) * 255 / 5000) as u8,
     };
     let ok = DisplayConfigSetDeviceInfo(&info.header);
     if ok == 0 {

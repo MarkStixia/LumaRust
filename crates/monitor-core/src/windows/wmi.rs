@@ -4,7 +4,7 @@
 use std::sync::Once;
 
 use windows::core::BSTR;
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
@@ -32,7 +32,7 @@ impl ComGuard {
     fn new() -> windows::core::Result<Self> {
         // Однократная процессная настройка безопасности COM (нужна для WMI/DCOM).
         COM_SECURITY.call_once(|| {
-            if let Err(e) = unsafe {
+            let res = unsafe {
                 CoInitializeSecurity(
                     None,
                     -1,
@@ -44,8 +44,13 @@ impl ComGuard {
                     EOAC_NONE,
                     None,
                 )
-            } {
-                tracing::warn!(%e, "CoInitializeSecurity failed; continuing");
+            };
+            match res {
+                Ok(()) => {}
+                // RPC_E_TOO_LATE: COM уже инициализирован на процесс/потоке — это норма,
+                // не фатальная ошибка (CoInitializeSecurity можно вызвать только один раз).
+                Err(e) if e.code() == RPC_E_TOO_LATE => {}
+                Err(e) => tracing::warn!(%e, "CoInitializeSecurity failed; continuing"),
             }
         });
 
