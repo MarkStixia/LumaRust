@@ -22,4 +22,4 @@ pub use models::{BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
 pub use subzero::{sub_zero_mapping, SubZeroState};
 
 #[cfg(target_os = "windows")]
-pub use windows::WindowsBackend;
+pub use windows::{diagnose_report, WindowsBackend};

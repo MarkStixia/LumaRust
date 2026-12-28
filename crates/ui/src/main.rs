@@ -20,6 +20,7 @@ slint::include_modules!();
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
@@ -74,6 +75,10 @@ struct Cli {
     /// Check daemon liveness.
     #[arg(long)]
     ping: bool,
+    /// Write a full monitor-detection diagnostic report to
+    /// %LOCALAPPDATA%\LumaRust\diagnose.txt (DisplayConfig, DDC/CI, WMI, backend list).
+    #[arg(long)]
+    diagnose: bool,
     /// MockBackend: preview without real hardware.
     #[arg(long, global = true)]
     mock: bool,
@@ -1291,10 +1296,64 @@ fn main() -> anyhow::Result<()> {
     tracing::info!("main start");
     let cli = Cli::parse();
     tracing::info!("args parsed");
+    if cli.diagnose {
+        // Диагностика: пишем отчёт в %LOCALAPPDATA%\LumaRust\diagnose.txt, GUI не запускаем.
+        tracing::info!("diagnose mode");
+        return run_diagnose();
+    }
     if let Some(req) = request_from_cli(&cli)? {
         // Консольный режим: Slint UI не запускаем.
         tracing::info!("cli mode: dispatching request");
         return run_cli(req);
     }
     run_gui(&cli)
+}
+
+/// `--diagnose`: полный отчёт об обнаружении мониторов в
+/// `%LOCALAPPDATA%\LumaRust\diagnose.txt` + краткая сводка в консоль.
+fn run_diagnose() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+
+    let report = {
+        #[cfg(target_os = "windows")]
+        {
+            monitor_core::diagnose_report()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // На не-Windows реального DDC/CI нет — отчёт строится по MockBackend.
+            let backend = monitor_core::mock::MockBackend::new();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let monitors = rt.block_on(backend.list_monitors()).unwrap_or_default();
+            let mut s = String::from("LumaRust --diagnose (non-Windows, MockBackend)\n");
+            s.push_str(&format!("[Backend list] {} monitor(s)\n", monitors.len()));
+            for m in &monitors {
+                s.push_str(&format!(
+                    "  {:<44} {:<16} {:>4}%  {}\n",
+                    m.id.0,
+                    format!("{:?}", m.backend_kind).to_lowercase(),
+                    m.current_brightness,
+                    m.name
+                ));
+            }
+            s
+        }
+    };
+
+    let dir = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let dir = dir.join("LumaRust");
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = dir.join("diagnose.txt");
+    std::fs::write(&path, &report)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+
+    println!("diagnostic report written to {}", path.display());
+    // Краткая сводка: число строк отчёта.
+    println!("{}", report.lines().count());
+    Ok(())
 }

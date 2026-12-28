@@ -73,6 +73,11 @@ impl PhysicalMonitors {
         self.inner.is_empty()
     }
 
+    /// Число физических мониторов в буфере (для диагностики `--diagnose`).
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
     /// Дескриптор первого физического монитора (основная панель).
     pub fn first_handle(&self) -> HANDLE {
         self.inner

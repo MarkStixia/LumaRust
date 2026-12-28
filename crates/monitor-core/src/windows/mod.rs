@@ -681,3 +681,120 @@ impl MonitorBackend for WindowsBackend {
         }
     }
 }
+
+/// Полная диагностика мониторов для `lumarust.exe --diagnose`.
+///
+/// Обходит все слои обнаружения и возвращает человекочитаемый отчёт:
+/// DisplayConfig-выводы (EDID/friendly/GDI-имена), HMONITOR-хендлы с DDC/CI
+/// (число физических мониторов, VCP 0x10, dxva2-фолбэк), WMI-панели и итоговый
+/// список бэкенда (включая [SW]-оверлеи). Вызывается синхронно из CLI-режима.
+#[must_use]
+pub fn diagnose_report() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "LumaRust --diagnose");
+    let _ = writeln!(out, "===================");
+
+    // === 1. DisplayConfig: активные выводы + EDID/friendly/GDI-имена ===
+    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
+    let _ = writeln!(out,);
+    let _ = writeln!(out, "[DisplayConfig] {} active path(s)", displays.len());
+    for d in &displays {
+        let _ = writeln!(out, "  device_path       = {}", d.device_path);
+        let _ = writeln!(out, "  friendly_name     = {}", d.friendly_name);
+        let _ = writeln!(out, "  gdi_device_name   = {}", d.gdi_device_name);
+        let _ = writeln!(out, "  edid_product_code = {:04X}", d.edid_product_code);
+    }
+
+    // === 2. HMONITOR + DDC/CI: физические мониторы, VCP 0x10, dxva2-фолбэк ===
+    let handles = unsafe { display::enumerate_monitor_handles() };
+    let _ = writeln!(out,);
+    let _ = writeln!(
+        out,
+        "[HMONITOR / DDC/CI] {} monitor handle(s)",
+        handles.len()
+    );
+    for h in &handles {
+        let (sz_device, rc) = unsafe { display::monitor_info_ex(*h) }.unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  szDevice = {} ({}x{} @({}, {}))",
+            sz_device,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            rc.left,
+            rc.top
+        );
+        match unsafe { ddc::PhysicalMonitors::acquire_with_retry(*h) } {
+            Ok(phys) => {
+                if phys.is_empty() {
+                    let _ = writeln!(out, "    physical monitors: 0 (no DDC/CI)");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    physical monitors: {} | desc = {}",
+                        phys.len(),
+                        phys.description()
+                    );
+                    let handle = phys.first_handle();
+                    match unsafe { ddc::get_vcp(handle, ddc::BRIGHTNESS_VCP) } {
+                        Ok((cur, max)) => {
+                            let _ = writeln!(
+                                out,
+                                "    VCP 0x10 (brightness): current={} max={}",
+                                cur, max
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "    VCP 0x10 failed: {}", e);
+                            match unsafe { ddc::get_brightness_dxva2(*h) } {
+                                Ok((min, cur, max)) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    dxva2 GetMonitorBrightness fallback: min={} current={} max={}",
+                                        min, cur, max
+                                    );
+                                }
+                                Err(e2) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    dxva2 GetMonitorBrightness fallback failed: {}",
+                                        e2
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "    GetPhysicalMonitorsFromHMONITOR failed: {}", e);
+            }
+        }
+    }
+
+    // === 3. WMI: встроенные панели ===
+    let wmi = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
+    let _ = writeln!(out,);
+    let _ = writeln!(out, "[WMI] {} built-in panel(s)", wmi.len());
+    for w in &wmi {
+        let _ = writeln!(out, "  {} = {}%", w.instance_name, w.current_brightness);
+    }
+
+    // === 4. Итоговый список бэкенда (аппаратные + [SW]-оверлеи) ===
+    let monitors = list_monitors_with_overlay(HashMap::new()).unwrap_or_default();
+    let _ = writeln!(out,);
+    let _ = writeln!(out, "[Backend list] {} monitor(s)", monitors.len());
+    for m in &monitors {
+        let _ = writeln!(
+            out,
+            "  {:<44} {:<16} {:>4}%  {}",
+            m.id.0,
+            format!("{:?}", m.backend_kind).to_lowercase(),
+            m.current_brightness,
+            m.name
+        );
+    }
+
+    out
+}
