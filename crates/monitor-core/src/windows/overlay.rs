@@ -19,19 +19,21 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use windows::core::BSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, GetStockObject, BLACK_BRUSH, HBRUSH, MONITORINFOEXW,
+    BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, BLACK_BRUSH, HBRUSH,
+    MONITORINFOEXW, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE,
-    SW_HIDE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
-    WM_POWERBROADCAST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA,
+    MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_PAINT, WM_POWERBROADCAST,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::models::MonitorId;
@@ -79,6 +81,9 @@ unsafe impl Sync for SyncHwnd {}
 struct OverlayWin {
     hwnd: SyncHwnd,
     rect: RECT,
+    /// Окно сейчас видимо (SW_SHOW). Нужен, чтобы ShowWindow вызывался только на
+    /// переходе hidden->visible, а не на каждом шаге ползунка (иначе чёрное мерцание).
+    visible: bool,
 }
 
 /// Состояние выделенного потока (доступно из wndproc через глобальный static).
@@ -326,6 +331,18 @@ unsafe extern "system" fn overlay_wndproc(
             // Сессия завершается: корректно выходим из message loop.
             PostQuitMessage(0);
         }
+        // Не стирать фоном (иначе белая вспышка до WM_PAINT).
+        WM_ERASEBKGND => return LRESULT(1),
+        // Заливка чёрной кистью: оверлей — чистый чёрный RGB(0,0,0) под alpha-композитом.
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(1);
+        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -349,26 +366,76 @@ unsafe fn drain_commands() {
 unsafe fn apply_command(cmd: OverlayCmd) {
     match cmd {
         OverlayCmd::SetBrightness { id, brightness } => {
-            let alpha = alpha_for_brightness(brightness);
+            // Жёсткий кламп: alpha никогда не уходит в 255 (полная чернота) — максимум 217.
+            let alpha = alpha_for_brightness(brightness).min(MAX_ALPHA);
             if let Some(hwnd) = overlay_hwnd(&id) {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                let _ = ShowWindow(hwnd, if brightness >= 100 { SW_HIDE } else { SW_SHOW });
+                let was_visible =
+                    with_runtime(|rt| rt.overlays.get(&id).map(|w| w.visible).unwrap_or(false));
+                if alpha == 0 {
+                    // Яркость 100%: оверлей не нужен. Скрываем ОДНОКРАТНО — только если
+                    // он был видим (переход из Sub-Zero обратно в норму).
+                    if was_visible {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        with_runtime(|rt| {
+                            if let Some(w) = rt.overlays.get_mut(&id) {
+                                w.visible = false;
+                            }
+                        });
+                    }
+                } else {
+                    // СНАЧАЛА alpha — ТОЛЬКО потом показ. На уже видимом окне при движении
+                    // ползунка вызываем исключительно SetLayeredWindowAttributes (без
+                    // ShowWindow / SetWindowPos / UpdateWindow / InvalidateRect) — это и
+                    // убирает чёрное мерцание.
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    if !was_visible {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        with_runtime(|rt| {
+                            if let Some(w) = rt.overlays.get_mut(&id) {
+                                w.visible = true;
+                            }
+                        });
+                    }
+                }
             }
         }
         OverlayCmd::SetAlpha { id, alpha } => {
             if let Some(hwnd) = overlay_hwnd(&id) {
-                let _ =
-                    SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha.min(MAX_ALPHA), LWA_ALPHA);
+                let alpha = alpha.min(MAX_ALPHA);
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                // Если задали ненулевую alpha на скрытом окне — показываем (переходный ShowWindow).
+                if alpha > 0 {
+                    let was_visible =
+                        with_runtime(|rt| rt.overlays.get(&id).map(|w| w.visible).unwrap_or(false));
+                    if !was_visible {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        with_runtime(|rt| {
+                            if let Some(w) = rt.overlays.get_mut(&id) {
+                                w.visible = true;
+                            }
+                        });
+                    }
+                }
             }
         }
         OverlayCmd::Show { id } => {
             if let Some(hwnd) = overlay_hwnd(&id) {
-                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                with_runtime(|rt| {
+                    if let Some(w) = rt.overlays.get_mut(&id) {
+                        w.visible = true;
+                    }
+                });
             }
         }
         OverlayCmd::Hide { id } => {
             if let Some(hwnd) = overlay_hwnd(&id) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                with_runtime(|rt| {
+                    if let Some(w) = rt.overlays.get_mut(&id) {
+                        w.visible = false;
+                    }
+                });
             }
         }
         OverlayCmd::Recompute => recompute_all(),
@@ -423,6 +490,8 @@ unsafe fn create_overlays(hinstance: windows::Win32::Foundation::HINSTANCE) {
             if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
                 tracing::warn!(%e, %device, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unsupported");
             }
+            // Сразу после создания выставляем alpha 0 (окно скрыто, не затемняет).
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             // Начальное состояние: скрыт (яркость 100%).
             let _ = ShowWindow(hwnd, SW_HIDE);
             created.push((
@@ -430,6 +499,7 @@ unsafe fn create_overlays(hinstance: windows::Win32::Foundation::HINSTANCE) {
                 OverlayWin {
                     hwnd: SyncHwnd(hwnd),
                     rect: r,
+                    visible: false,
                 },
             ));
         }

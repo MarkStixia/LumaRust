@@ -160,6 +160,72 @@ mod tests {
         }
     }
 
+    /// Полный цикл ползунка 100 → 80 → 50 → 0 → -10 → -30 → -50 → 0 → 100 для
+    /// аппаратного и [SW] монитора: alpha плавно растёт на фазе затемнения и
+    /// плавно возвращается, без скачков и без «мигания» к 100%.
+    #[test]
+    fn sub_zero_full_cycle_alpha_is_smooth() {
+        const CYCLE: [f32; 9] = [100.0, 80.0, 50.0, 0.0, -10.0, -30.0, -50.0, 0.0, 100.0];
+
+        // Аппаратный монитор + Sub-Zero.
+        let hw_states: Vec<SubZeroState> = CYCLE
+            .iter()
+            .map(|&v| sub_zero_mapping(v, true, false))
+            .collect();
+        let hw_alpha: Vec<u8> = hw_states.iter().map(|s| s.overlay_alpha).collect();
+        let hw_hw: Vec<u8> = hw_states.iter().map(|s| s.hardware).collect();
+        // Фаза затемнения (100 → -50, первые 7 шагов): alpha монотонно не убывает.
+        for a in hw_alpha[..7].windows(2) {
+            assert!(
+                a[0] <= a[1],
+                "hardware alpha jump down in dim phase: {hw_alpha:?}"
+            );
+        }
+        // В минусе аппаратная зафиксирована на 0 (не мигает к 100).
+        assert_eq!(&hw_hw[..7], &[100, 80, 50, 0, 0, 0, 0]);
+        // Возврат к 100: alpha снова 0, hardware снова 100.
+        assert_eq!(hw_alpha[8], 0);
+        assert_eq!(hw_hw[8], 100);
+        // Плавность: максимальный шаг alpha на фазе затемнения ограничен (нет скачка 0→217).
+        let max_step = hw_alpha[..7]
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_step <= 100,
+            "hardware alpha step too jumpy: {max_step} in {hw_alpha:?}"
+        );
+
+        // Программный монитор [SW] + Sub-Zero.
+        let sw_states: Vec<SubZeroState> = CYCLE
+            .iter()
+            .map(|&v| sub_zero_mapping(v, true, true))
+            .collect();
+        let sw_alpha: Vec<u8> = sw_states.iter().map(|s| s.overlay_alpha).collect();
+        // Фаза затемнения: alpha строго не убывает и плавно растёт 0 → 217.
+        for a in sw_alpha[..7].windows(2) {
+            assert!(
+                a[0] <= a[1],
+                "software alpha jump down in dim phase: {sw_alpha:?}"
+            );
+        }
+        assert_eq!(sw_alpha[0], 0);
+        assert_eq!(sw_alpha[6], 217);
+        // Плавность: шаг на фазе затемнения ограничен.
+        let sw_max_step = sw_alpha[..7]
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            sw_max_step <= 100,
+            "software alpha step too jumpy: {sw_max_step} in {sw_alpha:?}"
+        );
+        // Возврат к 100: alpha снова 0.
+        assert_eq!(sw_alpha[8], 0);
+    }
+
     /// Round-trip alpha ↔ brightness (с погрешностью ≤ 1 из-за целочисленного клампа).
     #[test]
     fn alpha_brightness_roundtrip() {
