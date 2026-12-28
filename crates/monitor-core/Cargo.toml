@@ -1,6 +1,6 @@
 [package]
 name = "monitor-core"
-version = "0.1.0"
+version = "0.15.0"
 edition = "2021"
 description = "Monitor discovery and brightness control core (DDC/CI, WMI, SDR white level) for twinkle-rs"
 
