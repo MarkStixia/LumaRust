@@ -5,7 +5,8 @@
 //! над `GetVCPFeatureAndVCPFeatureReply` / `SetVCPFeature`.
 
 use windows::Win32::Devices::Display::{
-    DestroyPhysicalMonitors, GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply,
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, SetMonitorBrightness,
     SetVCPFeature, PHYSICAL_MONITOR,
 };
 use windows::Win32::Foundation::{GetLastError, HANDLE};
@@ -18,6 +19,11 @@ pub const BRIGHTNESS_VCP: u8 = 0x10;
 /// VCP-код контраста (MCCS 0x12).
 pub const CONTRAST_VCP: u8 = 0x12;
 
+/// Максимум физических мониторов в буфере (ограничение Before allocation).
+const MAX_PHYSICAL: usize = 16;
+/// Число попыток DDC/CI-вызова с паузой 50 мс (транзиентные I²C-ошибки).
+const DDC_RETRIES: u32 = 3;
+
 /// RAII-массив физических мониторов одного `HMONITOR`.
 ///
 /// `Drop` вызывает `DestroyPhysicalMonitors`, поэтому дескрипторы не утекают.
@@ -27,26 +33,34 @@ pub struct PhysicalMonitors {
 
 impl PhysicalMonitors {
     /// Получить физические мониторы для `hmonitor`.
+    ///
+    /// Сначала узнаём точное число мониторов через
+    /// `GetNumberOfPhysicalMonitorsFromHMONITOR` и выделяем буфер под него
+    /// (с клампом `MAX_PHYSICAL`), затем заполняем через
+    /// `GetPhysicalMonitorsFromHMONITOR`.
     pub unsafe fn acquire(hmonitor: HMONITOR) -> windows::core::Result<Self> {
-        // dxva2 заполняет массив до `dwPhysicalMonitorArraySize`; лишние слоты
-        // остаются нулевыми (HANDLE(null)) и отсеиваются ниже.
-        const MAX_PHYSICAL: usize = 16;
-        let mut buf: Vec<PHYSICAL_MONITOR> = vec![PHYSICAL_MONITOR::default(); MAX_PHYSICAL];
+        let mut count: u32 = 0;
+        GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count)?;
+        if count == 0 {
+            return Ok(Self { inner: Vec::new() });
+        }
+        let count = (count as usize).min(MAX_PHYSICAL);
+        let mut buf: Vec<PHYSICAL_MONITOR> = vec![PHYSICAL_MONITOR::default(); count];
         GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut buf)?;
         buf.retain(|m| !m.hPhysicalMonitor.0.is_null());
         Ok(Self { inner: buf })
     }
 
     /// `acquire` с ретраями: DDC/CI-ответы часто транзиентны (монитор занят, кабель).
-    /// Две попытки с паузой ~50 мс.
+    /// Три попытки с паузой ~50 мс.
     pub unsafe fn acquire_with_retry(hmonitor: HMONITOR) -> windows::core::Result<Self> {
         let mut last = None;
-        for attempt in 0..2 {
+        for attempt in 0..DDC_RETRIES {
             match Self::acquire(hmonitor) {
                 Ok(p) => return Ok(p),
                 Err(e) => {
                     last = Some(e);
-                    if attempt == 0 {
+                    if attempt + 1 < DDC_RETRIES {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                 }
@@ -137,12 +151,28 @@ pub unsafe fn enumerate() -> windows::core::Result<Vec<DdcCiMonitor>> {
         let (current, max) = match get_vcp_with_retry(handle, BRIGHTNESS_VCP) {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(
-                    device = %sz_device,
-                    error = %e,
-                    "GetVCPFeatureAndVCPFeatureReply(0x10) failed (no DDC/CI brightness)"
-                );
-                continue;
+                // Фолбэк: dxva2 high-level GetMonitorBrightness (работает без сырого VCP 0x10).
+                match get_brightness_dxva2(hmonitor) {
+                    Ok((_min, cur, max)) => {
+                        tracing::info!(
+                            device = %sz_device,
+                            current = cur,
+                            max,
+                            "dxva2 GetMonitorBrightness fallback (VCP 0x10 silent)"
+                        );
+                        (cur, max)
+                    }
+                    Err(e2) => {
+                        tracing::warn!(
+                            device = %sz_device,
+                            error = %e,
+                            fallback_error = %e2,
+                            last_error = GetLastError().0,
+                            "no DDC/CI brightness: VCP 0x10 and dxva2 GetMonitorBrightness both failed"
+                        );
+                        continue;
+                    }
+                }
             }
         };
         let description = phys.description();
@@ -175,15 +205,15 @@ pub unsafe fn enumerate() -> windows::core::Result<Vec<DdcCiMonitor>> {
     Ok(out)
 }
 
-/// `get_vcp` с ретраями: две попытки с паузой ~50 мс (DDC/CIoften транзиентен).
+/// `get_vcp` с ретраями: три попытки с паузой ~50 мс (DDC/CI often транзиентен).
 unsafe fn get_vcp_with_retry(handle: HANDLE, code: u8) -> windows::core::Result<(u32, u32)> {
     let mut last = None;
-    for attempt in 0..2 {
+    for attempt in 0..DDC_RETRIES {
         match get_vcp(handle, code) {
             Ok(v) => return Ok(v),
             Err(e) => {
                 last = Some(e);
-                if attempt == 0 {
+                if attempt + 1 < DDC_RETRIES {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
@@ -206,6 +236,29 @@ pub unsafe fn get_vcp(handle: HANDLE, code: u8) -> windows::core::Result<(u32, u
 /// Записать значение VCP-кода.
 pub unsafe fn set_vcp(handle: HANDLE, code: u8, value: u32) -> windows::core::Result<()> {
     let ok = SetVCPFeature(handle, code, value);
+    if ok == 0 {
+        return Err(win32_error(GetLastError().0 as i32));
+    }
+    Ok(())
+}
+
+/// Фолбэк dxva2 high-level API: яркость через `GetMonitorBrightness`.
+/// Работает даже когда сырой VCP 0x10 не отвечает (часть мониторов/кабелей).
+/// Возвращает (min, current, max) в аппаратных единицах.
+pub unsafe fn get_brightness_dxva2(hmonitor: HMONITOR) -> windows::core::Result<(u32, u32, u32)> {
+    let mut min = 0u32;
+    let mut cur = 0u32;
+    let mut max = 0u32;
+    let ok = GetMonitorBrightness(HANDLE(hmonitor.0), &mut min, &mut cur, &mut max);
+    if ok == 0 {
+        return Err(win32_error(GetLastError().0 as i32));
+    }
+    Ok((min, cur, max))
+}
+
+/// Фолбэк dxva2 high-level API: запись яркости через `SetMonitorBrightness`.
+pub unsafe fn set_brightness_dxva2(handle: HANDLE, value: u32) -> windows::core::Result<()> {
+    let ok = SetMonitorBrightness(handle, value);
     if ok == 0 {
         return Err(win32_error(GetLastError().0 as i32));
     }

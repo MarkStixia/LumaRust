@@ -334,6 +334,8 @@ fn list_monitors_with_overlay(
 
     let wmi_list = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
     let handles = unsafe { display::enumerate_monitor_handles() };
+    // DisplayConfig-записи для EDID/friendly-имени [SW]-мониторов (матч по viewGdiDeviceName).
+    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
 
     let mut overlay_count = 0;
     for h in &handles {
@@ -376,7 +378,18 @@ fn list_monitors_with_overlay(
         }
 
         let id = format!("overlay|{}", sz_device);
-        let name = if !sz_device.is_empty() {
+        // Реальное имя из DisplayConfig (EDID/friendly), матч по viewGdiDeviceName == szDevice.
+        let friendly = displays
+            .iter()
+            .find(|d| {
+                (!d.gdi_device_name.is_empty() && d.gdi_device_name == sz_device)
+                    || (!d.device_path.is_empty() && d.device_path == sz_device)
+            })
+            .map(|d| d.friendly_name.clone())
+            .unwrap_or_default();
+        let name = if !friendly.is_empty() {
+            friendly
+        } else if !sz_device.is_empty() {
             sz_device.clone()
         } else {
             "Display".to_string()
@@ -492,10 +505,20 @@ fn set_brightness_blocking(id: &str, value: u8) -> Result<(), BackendError> {
             let hw = denormalize(value, max);
             unsafe {
                 let handle = mon.phys.first_handle();
-                ddc::set_vcp(handle, ddc::BRIGHTNESS_VCP, hw).map_err(|e| {
-                    // Ошибки I²C/DDC обычно транзиентны (монитор занят, кабель).
-                    BackendError::Transient(e.to_string())
-                })?;
+                match ddc::set_vcp(handle, ddc::BRIGHTNESS_VCP, hw) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        // Фолбэк: dxva2 high-level SetMonitorBrightness (работает без сырого VCP).
+                        tracing::warn!(
+                            device = %id,
+                            error = %e,
+                            "SetVCPFeature(0x10) failed; trying dxva2 SetMonitorBrightness"
+                        );
+                        ddc::set_brightness_dxva2(handle, hw).map_err(|e2| {
+                            BackendError::Transient(format!("{e}; dxva2 fallback: {e2}"))
+                        })?;
+                    }
+                }
             }
             Ok(())
         }
@@ -617,12 +640,6 @@ impl MonitorBackend for WindowsBackend {
             .await
             .map_err(|e| BackendError::Io(e.to_string()))?;
         res?;
-
-        // Sub-Zero: при яркости 0 дополнительно затемняем оверлеем ниже аппаратного 0%.
-        if self.sub_zero.load(Ordering::Relaxed) && value == 0 {
-            let overlay_id = MonitorId::new(format!("overlay|{device}"));
-            self.overlay.set_brightness(&overlay_id, 0);
-        }
 
         self.cache_brightness(&id, value);
         Ok(())

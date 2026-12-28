@@ -6,9 +6,10 @@ use windows::core::BOOL;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
     QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{GetLastError, LPARAM, LUID, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -41,6 +42,9 @@ pub struct DisplayConfigSetSdrWhiteLevel {
 pub struct DisplayEntry {
     pub device_path: String,
     pub friendly_name: String,
+    /// `viewGdiDeviceName` из `GET_SOURCE_NAME` — путь вида `\\.\DISPLAY1`,
+    /// совпадающий с `MONITORINFOEXW.szDevice`. Ключ для матчинга [SW]-фолбэка.
+    pub gdi_device_name: String,
     pub edid_product_code: u16,
     pub adapter_luid: LUID,
     pub target_id: u32,
@@ -83,6 +87,7 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
     );
     let mut out = Vec::new();
     for path in paths.iter() {
+        // GET_TARGET_NAME → monitorFriendlyDeviceName + monitorDevicePath + EDID.
         let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
         info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         info.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
@@ -97,9 +102,25 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
             );
             continue;
         }
+        // GET_SOURCE_NAME → viewGdiDeviceName (`\\.\DISPLAY1`), матчится с szDevice.
+        let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        src.header.adapterId = path.sourceInfo.adapterId;
+        src.header.id = path.sourceInfo.id;
+        let gdi_device_name = if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
+            wide_to_string(&src.viewGdiDeviceName)
+        } else {
+            tracing::warn!(
+                win32_error = GetLastError().0,
+                "DisplayConfigGetDeviceInfo(GET_SOURCE_NAME) failed for a path"
+            );
+            String::new()
+        };
         out.push(DisplayEntry {
             device_path: wide_to_string(&info.monitorDevicePath),
             friendly_name: wide_to_string(&info.monitorFriendlyDeviceName),
+            gdi_device_name,
             edid_product_code: info.edidProductCodeId,
             adapter_luid: path.targetInfo.adapterId,
             target_id: path.targetInfo.id,
