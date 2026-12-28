@@ -6,7 +6,6 @@
 //    accent fill between 0% and thumb (value >= 0) or night fill thumb..0% (value < 0)
 //  - scale labels "Sub-Zero" / "0%" / "100%" for Sub-Zero monitors
 
-import { HorizontalBox } from "std-widgets.slint";
 import { Palette } from "../tokens.slint";
 
 export component BrightnessSlider {
@@ -38,7 +37,6 @@ export component BrightnessSlider {
     forward-focus: focus-scope;
 
     touch-area := TouchArea {
-        property <float> pressed-value;
         enabled: root.enabled;
         pointer-event(event) => {
             if (event.button != PointerEventButton.left) {
@@ -48,18 +46,17 @@ export component BrightnessSlider {
                 root.handle-pressed = false;
                 return;
             }
-            if (!root.handle-has-hover) {
-                root.set-value(root.size-to-value(touch-area.mouse-x, root.width) + eff-min);
-            }
-            self.pressed-value = value;
+            // Down: абсолютный прыжок к позиции клика (как нативный range input).
+            root.set-value(root.pos-to-value(touch-area.mouse-x));
             focus-scope.focus();
             root.handle-pressed = true;
         }
         moved => {
-            if (!self.enabled) {
+            // Drag: только пока кнопка удерживается; абсолютная позиция от курсора.
+            if (!self.enabled || !self.pressed) {
                 return;
             }
-            root.set-value(self.pressed-value + root.size-to-value(touch-area.mouse-x - touch-area.pressed-x, root.width - 20px));
+            root.set-value(root.pos-to-value(touch-area.mouse-x));
         }
         // Колесо над ползунком: шаг ±5%, диапазон Sub-Zero aware.
         scroll-event(event) => {
@@ -99,8 +96,11 @@ export component BrightnessSlider {
         }
     }
 
-    pure function size-to-value(size: length, range: length) -> float {
-        size * (maximum - eff-min) / range;
+    pure function pos-to-value(mx: length) -> float {
+        // Абсолютная позиция → значение, inset по радиусу thumb (10px) как нативный range.
+        let raw = (mx - 10px) / (root.width - 20px);
+        let frac = max(0, min(1, raw));
+        eff-min + frac * (maximum - eff-min);
     }
 
     public function set-value(v: float) {
@@ -183,27 +183,37 @@ export component BrightnessSlider {
         drop-shadow-blur: 4px;
     }
 
-    // --- scale labels (Sub-Zero only) ---
-    if root.sub-zero : HorizontalBox {
+    // --- scale labels (Sub-Zero only): "Sub-Zero" / "0%" (33.3%) / "100%" ---
+    if root.sub-zero : Rectangle {
         x: 0;
         y: 30px;
         width: 100%;
         height: 16px;
         Text {
+            x: 0;
+            y: 0;
+            width: 60px;
             text: "Sub-Zero";
             color: palette.text-secondary;
             font-size: 11px;
             vertical-alignment: center;
+            horizontal-alignment: left;
         }
+        // 0% находится на отметке (0 - (-50)) / (100 - (-50)) = 33.3% шкалы.
         Text {
+            x: root.width * 0.333 - 15px;
+            y: 0;
+            width: 30px;
             text: "0%";
             color: palette.text-secondary;
             font-size: 11px;
             vertical-alignment: center;
             horizontal-alignment: center;
-            horizontal-stretch: 1;
         }
         Text {
+            x: root.width - 40px;
+            y: 0;
+            width: 40px;
             text: "100%";
             color: palette.text-secondary;
             font-size: 11px;

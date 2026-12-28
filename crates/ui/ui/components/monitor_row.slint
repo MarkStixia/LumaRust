@@ -54,13 +54,32 @@ export component MonitorRow {
                     }
                 }
 
-                Text {
-                    text: root.brightness-text;
-                    color: root.brightness < 0 ? palette.night : palette.text-primary;
-                    font-size: 14px;
-                    vertical-alignment: center;
-                    min-width: 40px;
-                    horizontal-alignment: right;
+                // Процент прибит вправо; при Sub-Zero (< 0%) — фиолетовый + иконка луны.
+                HorizontalBox {
+                    spacing: 4px;
+                    if root.brightness < 0 : Rectangle {
+                        width: 14px;
+                        height: 100%;
+                        Path {
+                            y: (parent.height - 14px) / 2;
+                            width: 14px;
+                            height: 14px;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
+                            fill: palette.night;
+                        }
+                    }
+                    Text {
+                        text: root.brightness-text;
+                        color: root.brightness < 0 ? palette.night : palette.text-primary;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        min-width: 40px;
+                        horizontal-alignment: right;
+                    }
                 }
             }
 

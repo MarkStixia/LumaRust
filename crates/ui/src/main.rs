@@ -17,15 +17,17 @@ mod win_native;
 
 slint::include_modules!();
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use lumarust_daemon::config::{self, Config};
 use lumarust_daemon::ipc::{self, ChangeNotifier};
 use lumarust_daemon::protocol::{Request, Response};
 use monitor_core::models::{BackendKind, ConnectionType, MonitorId, MonitorInfo};
+use monitor_core::subzero::sub_zero_mapping;
 use monitor_core::worker::{BrightnessWorker, WorkerConfig};
 use monitor_core::MonitorBackend;
 
@@ -365,6 +367,16 @@ fn attach_parent_console() {
     }
 }
 
+/// `Rc<VecModel>` с asserted Send/Sync: мутация модели происходит только на
+/// UI-потоке (Slint-колбэки и `invoke_from_event_loop`), кросс-поток — лишь
+/// через notify-канал, поэтому гонок за внутренним RefCell нет.
+#[derive(Clone)]
+struct UiModel(Rc<VecModel<MonitorItem>>);
+// SAFETY: VecModel трогается только на UI-потоке.
+unsafe impl Send for UiModel {}
+// SAFETY: см. Send — состояние читается/пишется под UI-потоком.
+unsafe impl Sync for UiModel {}
+
 fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &Config) {
     items.clear();
     for m in monitors {
@@ -386,11 +398,19 @@ fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &C
             m.backend_kind,
             BackendKind::SoftwareOverlay | BackendKind::Gamma
         );
+        // Бейдж типа подключения для вкладки Monitors (DDC / WMI / SDR / SW).
+        let type_badge = match m.connection {
+            ConnectionType::DdcCi => "DDC",
+            ConnectionType::Wmi => "WMI",
+            ConnectionType::SdrWhiteLevel => "SDR",
+            ConnectionType::Overlay => "SW",
+        };
         items.push(MonitorItem {
             name: name.into(),
             brightness,
             brightness_text: format!("{}%", brightness as i32).into(),
             is_software,
+            type_badge: type_badge.into(),
             sub_zero,
             hidden,
             id: m.id.0.clone().into(),
@@ -500,24 +520,27 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
-    // Общий refresh: перестраивает модели обоих окон из items.
-    let flyout_weak = flyout.as_weak();
-    let settings_weak = settings.as_weak();
+    // Единая модель для обоих окон. Держим Rc<VecModel> и мутируем on-place:
+    // set_row_data при drag яркости (обновляется только строка, for-loop и
+    // захват указателя не рвутся), set_vec — при полном перестроении (rescan).
+    let shared_model = Arc::new(UiModel(Rc::new(VecModel::from(Vec::new()))));
+
     let items_for_refresh = items.clone();
+    let shared_for_refresh = shared_model.clone();
     let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let model = ModelRc::new(VecModel::from(
-            items_for_refresh
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
-        ));
-        if let Some(f) = flyout_weak.upgrade() {
-            f.set_monitor_model(model.clone());
-        }
-        if let Some(s) = settings_weak.upgrade() {
-            s.set_monitor_model(model);
-        }
+        let items_clone = items_for_refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        shared_for_refresh.0.set_vec(items_clone);
     });
+
+    // Привязать модель к окнам один раз; дальше изменения идут через shared_model.
+    {
+        let model = shared_model.0.clone();
+        flyout.set_monitor_model(ModelRc::from(model.clone()));
+        settings.set_monitor_model(ModelRc::from(model));
+    }
 
     // Изменения из CLI/hotkey/трея → обновление UI внутри event loop Slint.
     let refresh_for_notify = refresh.clone();
@@ -550,6 +573,13 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         flyout.set_linked(c.link_default);
         flyout.set_night_active(c.sub_zero);
         flyout.set_reset_enabled(true);
+        // Лунка в футере: активна, если хоть один монитор уже в Sub-Zero (< 0%).
+        let any_night = items
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|it| it.brightness < 0.0);
+        flyout.set_any_night(any_night);
         settings.set_theme(theme);
         settings.set_autostart(c.autostart);
         settings.set_link_default(c.link_default);
@@ -829,23 +859,35 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     // --- Ползунок/колесо яркости: оптимистичное обновление модели + очередь воркера ---
     let items_bright = items.clone();
-    let refresh_bright = refresh.clone();
+    let shared_bright = shared_model.clone();
     let flyout_link_bright = flyout.as_weak();
     let worker_bright = worker.clone();
     let handle_bright = handle.clone();
     flyout.on_brightness_changed(move |id, value| {
-        for it in items_bright
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
-        {
-            if it.id.as_str() == id.as_str() {
-                it.brightness = value;
-                it.brightness_text = format!("{}%", value as i32).into();
-                break;
+        // Оптимистично обновляем items и строку модели in-place (set_row_data),
+        // НЕ пересоздавая ModelRc — иначе drag обрывается на первом же шаге.
+        let (idx, sub_zero, is_software, any_night) = {
+            let mut guard = items_bright.lock().unwrap_or_else(|p| p.into_inner());
+            let idx = guard.iter().position(|it| it.id.as_str() == id.as_str());
+            let any_night = guard.iter().any(|it| it.brightness < 0.0);
+            match idx {
+                Some(i) => {
+                    guard[i].brightness = value;
+                    guard[i].brightness_text = format!("{}%", value as i32).into();
+                    (Some(i), guard[i].sub_zero, guard[i].is_software, any_night)
+                }
+                None => (None, false, false, any_night),
             }
+        };
+        if let Some(i) = idx {
+            let item = items_bright.lock().unwrap_or_else(|p| p.into_inner())[i].clone();
+            let model = shared_bright.0.clone();
+            model.set_row_data(i, item);
         }
-        refresh_bright();
+        // Лунка в футере подсвечивается, когда хотя бы один монитор ушёл в Sub-Zero.
+        if let Some(f) = flyout_link_bright.upgrade() {
+            f.set_any_night(any_night);
+        }
 
         let linked = flyout_link_bright
             .upgrade()
@@ -868,19 +910,22 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         handle.spawn(async move {
             for mid in ids {
                 let mon_id = MonitorId::new(mid.clone());
-                let result: anyhow::Result<()> = async {
-                    if value < 0.0 {
-                        // Sub-Zero: железо в 0%, оверлей берёт отрицательную часть.
-                        worker.set_brightness(&mon_id, 0).await?;
-                        let overlay_value = ((value + 50.0) * 2.0).clamp(0.0, 100.0) as u8;
-                        let ov_id = match mid.split_once('|') {
-                            Some((_, device)) => MonitorId::new(format!("overlay|{device}")),
-                            None => mon_id.clone(),
-                        };
-                        worker.set_brightness(&ov_id, overlay_value).await?;
-                    } else {
-                        worker.set_brightness(&mon_id, value as u8).await?;
+                // Единая монотонная кривая Sub-Zero (monitor_core::sub_zero):
+                // hardware фиксируется, оверлей берёт остаток — без скачков.
+                let state = sub_zero_mapping(value, sub_zero, is_software);
+                let ov_id = if is_software {
+                    mon_id.clone()
+                } else {
+                    match mid.split_once('|') {
+                        Some((_, device)) => MonitorId::new(format!("overlay|{device}")),
+                        None => mon_id.clone(),
                     }
+                };
+                let result: anyhow::Result<()> = async {
+                    worker.set_brightness(&mon_id, state.hardware).await?;
+                    worker
+                        .set_brightness(&ov_id, state.overlay_brightness)
+                        .await?;
                     Ok(())
                 }
                 .await;
