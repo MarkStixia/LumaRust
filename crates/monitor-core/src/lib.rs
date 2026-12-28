@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod mock;
 pub mod models;
+pub mod subzero;
 pub mod worker;
 
 #[cfg(target_os = "windows")]
@@ -18,6 +19,7 @@ pub mod windows;
 
 pub use backend::{BackendError, MonitorBackend};
 pub use models::{BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
+pub use subzero::{sub_zero_mapping, SubZeroState};
 
 #[cfg(target_os = "windows")]
 pub use windows::WindowsBackend;
