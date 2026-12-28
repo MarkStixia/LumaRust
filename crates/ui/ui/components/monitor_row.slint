@@ -19,12 +19,17 @@ export component MonitorRow {
     palette := Palette { theme: root.theme; }
 
     VerticalBox {
-        spacing: 4px;
+        spacing: 2px;
 
         Rectangle {
-            height: 24px;
+            // min-height вместо жёсткой высоты: имя не обрезается снизу.
+            min-height: 18px;
+            width: 100%;
 
+            // Имя + SW-бейдж: элидятся в ширину строки минус место под процент справа.
             HorizontalBox {
+                width: parent.width - 62px;
+                height: 100%;
                 spacing: 8px;
 
                 Text {
@@ -32,7 +37,6 @@ export component MonitorRow {
                     color: palette.text-primary;
                     font-size: 14px;
                     vertical-alignment: center;
-                    horizontal-stretch: 1;
                     overflow: elide;
                 }
 
@@ -53,33 +57,39 @@ export component MonitorRow {
                         horizontal-alignment: center;
                     }
                 }
+            }
 
-                // Процент прибит вправо; при Sub-Zero (< 0%) — фиолетовый + иконка луны.
-                HorizontalBox {
-                    spacing: 4px;
-                    if root.brightness < 0 : Rectangle {
+            // Процент прибит вправо АБСОЛЮТНО (x: parent.width - 62px): не зависит
+            // от stretch-спейсера, поэтому не уезжает за правый край при вертикальном
+            // скролле списка. При Sub-Zero (< 0%) — фиолетовый + иконка луны.
+            HorizontalBox {
+                x: parent.width - 62px;
+                y: 0;
+                width: 62px;
+                height: 100%;
+                spacing: 4px;
+                if root.brightness < 0 : Rectangle {
+                    width: 14px;
+                    height: 100%;
+                    Path {
+                        y: (parent.height - 14px) / 2;
                         width: 14px;
-                        height: 100%;
-                        Path {
-                            y: (parent.height - 14px) / 2;
-                            width: 14px;
-                            height: 14px;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
-                            fill: palette.night;
-                        }
+                        height: 14px;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
+                        fill: palette.night;
                     }
-                    Text {
-                        text: root.brightness-text;
-                        color: root.brightness < 0 ? palette.night : palette.text-primary;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                        min-width: 40px;
-                        horizontal-alignment: right;
-                    }
+                }
+                Text {
+                    text: root.brightness-text;
+                    color: root.brightness < 0 ? palette.night : palette.text-primary;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    width: 44px;
+                    horizontal-alignment: right;
                 }
             }
 

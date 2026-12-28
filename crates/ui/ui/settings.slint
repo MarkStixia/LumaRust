@@ -30,8 +30,8 @@ component HeaderButton {
     callback clicked;
 
     palette := Palette { theme: root.theme; }
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
 
     Rectangle {
         border-radius: 4px;
@@ -80,25 +80,26 @@ component HeaderButton {
 }
 
 // Footer pill button (radius 16) with an optional leading moon icon.
+// Компактная (horizontal-stretch: 0): между пилюлями в футере стоит stretch-спейсер.
+// Нейтральный surface-card + stroke; night-цвет (рамка + лунка) только когда
+// хотя бы один монитор реально в Sub-Zero (< 0%) — не при 100%.
 component PillButton {
     in property <string> text;
-    in property <bool> selected: false;
     in property <bool> enabled: true;
     in property <bool> show-moon: false;
-    // Лунка подсвечивается night-цветом только когда хотя бы один монитор в Sub-Zero (< 0%).
+    // Хотя бы один монитор в Sub-Zero (< 0%) — подсветка night-цветом.
     in property <bool> any-night: false;
     in property <int> theme: 0;
     callback clicked;
 
     palette := Palette { theme: root.theme; }
-    height: 32px;
-    horizontal-stretch: 1;
+    height: 28px;
+    horizontal-stretch: 0;
 
     Rectangle {
-        border-radius: 16px;
-        background: root.selected ? palette.accent
-                  : (root.enabled && touch-area.has-hover ? palette.hover : palette.surface-card);
-        border-color: root.selected ? palette.accent : palette.stroke;
+        border-radius: 14px;
+        background: root.enabled && touch-area.has-hover ? palette.hover : palette.surface-card;
+        border-color: root.any-night ? palette.night : palette.stroke;
         border-width: 1px;
         // Приглушение неактивной пилюли (Reset без активного программного затемнения).
         opacity: root.enabled ? 1 : 0.4;
@@ -116,15 +117,14 @@ component PillButton {
                     viewbox-width: 24;
                     viewbox-height: 24;
                     commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
-                    fill: root.selected ? palette.on-accent
-                        : (root.any-night ? palette.night : palette.text-secondary);
+                    fill: root.any-night ? palette.night : palette.text-secondary;
                 }
             Text {
                 text: root.text;
-                color: root.selected ? palette.on-accent
-                     : (root.enabled ? palette.text-primary : palette.text-secondary);
+                color: root.enabled ? palette.text-primary : palette.text-secondary;
                 font-size: 13px;
                 vertical-alignment: center;
+                horizontal-alignment: center;
             }
         }
         touch-area := TouchArea {
@@ -222,8 +222,9 @@ export component Flyout inherits Window {
     title: "LumaRust";
     // Фиксированные размеры: flyout не должен схлопываться в 0×0 до первой отрисовки.
     // (Slint не позволяет width+min-width и height+min-height одновременно.)
+    // 380px: контент (3 монитора + футер) помещается, лишние мониторы — через ScrollView.
     width: 360px;
-    height: 480px;
+    height: 380px;
     no-frame: true;
 
     Rectangle {
@@ -234,15 +235,23 @@ export component Flyout inherits Window {
         background: palette.surface-flyout;
 
         VerticalBox {
-            padding: 12px;
-            spacing: 8px;
+            // Растягиваем на всю высоту окна: тогда ScrollView (vertical-stretch: 1)
+            // сжимается под контент, а футер с пилюлями остаётся прижатым к низу
+            // и не выталкивается за нижний край flyout.
+            // Плотный padding/spacing: 3 монитора должны помещаться в 380px
+            // без вертикального скролла (скролл в Slint ломает горизонтальную
+            // раскладку строк — проценты уходят за правый край).
+            width: 100%;
+            height: 100%;
+            padding: 8px;
+            spacing: 4px;
 
             // === Header ===
             HorizontalBox {
                 spacing: 8px;
                 Text {
                     text: "LumaRust";
-                    font-size: 20px;
+                    font-size: 16px;
                     font-weight: 600;
                     color: palette.text-primary;
                     vertical-alignment: center;
@@ -307,7 +316,11 @@ export component Flyout inherits Window {
             ScrollView {
                 vertical-stretch: 1;
                 VerticalBox {
-                    spacing: 4px;
+                    // Явная ширина вьюпорта: строки растягиваются на всю ширину,
+                    // а не на «естественную» preferred-ширину имени — иначе при
+                    // вертикальном скролле проценты уходят за правый край.
+                    width: 100%;
+                    spacing: 2px;
                     if root.monitor-model.length == 0:
                         Rectangle {
                             height: 120px;
@@ -323,6 +336,7 @@ export component Flyout inherits Window {
                         }
                     for item in root.monitor-model:
                         MonitorRow {
+                            width: 100%;
                             name: item.name;
                             brightness: item.brightness;
                             brightness-text: item.brightness-text;
@@ -342,7 +356,6 @@ export component Flyout inherits Window {
                 PillButton {
                     text: "Night / Sub-Zero";
                     show-moon: true;
-                    selected: root.night-active;
                     any-night: root.any-night;
                     theme: root.theme;
                     clicked => {
@@ -442,7 +455,7 @@ export component Settings inherits Window {
     // DWM backdrop (Mica) активен — фон прозрачный.
     in-out property <bool> mica: true;
 
-    property <int> tab: 0; // 0 = General, 1 = Monitors, 2 = Hotkeys
+    in-out property <int> tab: 0; // 0 = General, 1 = Monitors, 2 = Hotkeys
 
     callback close-settings;
     callback theme-pref-changed;
@@ -524,6 +537,9 @@ export component Settings inherits Window {
                                     HorizontalBox {
                                         spacing: 8px;
                                         VerticalBox {
+                                            // Текстовая колонка забирает всё свободное место,
+                                            // чтобы ToggleSwitch не вылезал за边框 карточки.
+                                            horizontal-stretch: 1;
                                             vertical-stretch: 1;
                                             spacing: 2px;
                                             Text {
@@ -535,9 +551,11 @@ export component Settings inherits Window {
                                                 text: "Start LumaRust automatically when you sign in";
                                                 font-size: 12px;
                                                 color: palette.text-secondary;
+                                                wrap: word-wrap;
                                             }
                                         }
                                         ToggleSwitch {
+                                            horizontal-stretch: 0;
                                             checked: root.autostart;
                                             theme: root.theme;
                                             toggled => { root.autostart-changed(); }
@@ -549,6 +567,7 @@ export component Settings inherits Window {
                                     HorizontalBox {
                                         spacing: 8px;
                                         VerticalBox {
+                                            horizontal-stretch: 1;
                                             vertical-stretch: 1;
                                             spacing: 2px;
                                             Text {
@@ -560,9 +579,11 @@ export component Settings inherits Window {
                                                 text: "Apply brightness changes to every display at once";
                                                 font-size: 12px;
                                                 color: palette.text-secondary;
+                                                wrap: word-wrap;
                                             }
                                         }
                                         ToggleSwitch {
+                                            horizontal-stretch: 0;
                                             checked: root.link-default;
                                             theme: root.theme;
                                             toggled => { root.link-default-changed(); }
