@@ -31,7 +31,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, ReleaseCapture,
+    SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GetCursorPos, GetSystemMetrics,
@@ -40,7 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_DISPLAYCHANGE, WM_KILLFOCUS,
-    WM_POWERBROADCAST, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_POWERBROADCAST, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
@@ -374,6 +376,17 @@ pub fn flyout_position_near_taskbar(hwnd: HWND, phys_w: i32, phys_h: i32) -> (i3
 /// Отметить момент показа в subclass-контексте (cooldown автоскрытия).
 pub fn show_flyout_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
     unsafe {
+        // Ставим last_show_ms ДО показа: focus-loss (WM_ACTIVATEAPP deactivate /
+        // WM_KILLFOCUS) срабатывает во время ShowWindow (окно из трея не активируется
+        // из-за foreground lock), и cooldown должен покрыть этот первый focus-loss,
+        // иначе flyout мгновенно скрывается сразу после открытия.
+        SUBCLASS.with(|s| {
+            if let Some(c) = s.borrow_mut().as_mut() {
+                c.last_show_ms.set(now_ms());
+            }
+        });
+        // SWP_NOACTIVATE не ставим: flyout должен активироваться (получить фокус),
+        // иначе WM_ACTIVATEAPP(deactivate) гасит его сразу после показа.
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -381,14 +394,9 @@ pub fn show_flyout_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) 
             y,
             phys_w,
             phys_h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_SHOWWINDOW,
         );
         let _ = SetForegroundWindow(hwnd);
-        SUBCLASS.with(|s| {
-            if let Some(c) = s.borrow_mut().as_mut() {
-                c.last_show_ms.set(now_ms());
-            }
-        });
         tracing::info!(x, y, phys_w, phys_h, "flyout_show: positioned + shown");
     }
 }
@@ -594,6 +602,24 @@ unsafe extern "system" fn menu_wndproc(
                 });
             }
         }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            // Клик при захвате мыши (SetCapture в show_menu_window): если вне rect
+            // меню — закрываем; внутри — ReleaseCapture, клик обработает Slint.
+            unsafe {
+                let _ = ReleaseCapture();
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let (px, py) = cursor_pos();
+                if px < r.left || px >= r.right || py < r.top || py >= r.bottom {
+                    tracing::info!("menu click outside rect: hiding");
+                    MENU_SUBCLASS.with(|s| {
+                        if let Some(c) = s.borrow().as_ref() {
+                            (c.on_hide)();
+                        }
+                    });
+                }
+            }
+        }
         WM_WINDOWPOSCHANGED => {
             // Аналог flyout: пере-применяем TOOLWINDOW после winit EXSTYLE-reset.
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -612,6 +638,27 @@ unsafe extern "system" fn menu_wndproc(
             CallWindowProcW(Some(orig), hwnd, msg, wparam, lparam)
         }
         None => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Принудительно ставит sun-иконку в заголовок окна Settings (WM_SETICON SMALL+BIG).
+/// winit не трогает иконку (Slint не передаёт window_icon, класс имеет hIconSm=0),
+/// поэтому одного WM_SETICON достаточно — она не будет перебитa.
+pub fn force_settings_icon(hwnd: HWND) {
+    unsafe {
+        let icon = cached_sun_icon();
+        if icon.is_invalid() {
+            tracing::warn!("force_settings_icon: sun icon invalid, skip");
+            return;
+        }
+        use windows::Win32::Foundation::{LPARAM, WPARAM as W};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETICON};
+        let r0 = SendMessageW(hwnd, WM_SETICON, Some(W(0)), Some(LPARAM(icon.0 as isize)));
+        let r1 = SendMessageW(hwnd, WM_SETICON, Some(W(1)), Some(LPARAM(icon.0 as isize)));
+        tracing::info!(
+            "force_settings_icon: WM_SETICON applied hwnd={:?} icon={:?} r0={:?} r1={:?}",
+            hwnd, icon, r0, r1
+        );
     }
 }
 
@@ -682,6 +729,9 @@ unsafe extern "system" fn settings_wndproc(
 /// Показать окно меню трея у курсора (physical px) + DWM-скругление/бордер.
 pub fn show_menu_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
     unsafe {
+        // Активируем меню (не NOACTIVATE): toolwindow получает фокус через
+        // SetForegroundWindow (ПКМ по трею — user gesture, foreground lock снят),
+        // тогда WM_KILLFOCUS приходит при клике вне → меню закрывается.
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -689,9 +739,12 @@ pub fn show_menu_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
             y,
             phys_w,
             phys_h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_SHOWWINDOW,
         );
-        tracing::info!(x, y, phys_w, phys_h, "menu_show: positioned + shown");
+        let _ = SetForegroundWindow(hwnd);
+        // Захват мыши: любой клик (вне меню) приходит нам → закрываем меню.
+        let _ = SetCapture(hwnd);
+        tracing::info!(x, y, phys_w, phys_h, "menu_show: positioned + shown + captured");
     }
 }
 
