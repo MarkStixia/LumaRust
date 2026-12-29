@@ -1918,8 +1918,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         // у курсора (above-left, clamp в экран), auto-hide на клик/Esc/потерю фокуса.
         let menu_slot: Arc<SendSync<Mutex<Option<TrayMenu>>>> =
             Arc::new(SendSync(Mutex::new(None)));
+        // Меню-окно переиспользуется (тот же HWND), поэтому subclass'нуть wndproc
+        // нужно ОДИН раз: повторный SetWindowLongPtrW(GWLP_WNDPROC) сохранит orig =
+        // наш же menu_wndproc → рекурсивный CallWindowProcW → краш (user32 AV).
+        let menu_subclassed: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
         let on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new({
             let menu_slot = menu_slot.clone();
+            let menu_subclassed = menu_subclassed.clone();
             let flyout_weak = flyout.as_weak();
             let on_toggle = on_toggle.clone();
             let on_settings = on_settings.clone();
@@ -1928,6 +1934,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             let cfg_m = cfg.clone();
             move |cx, cy| {
                 let slot = menu_slot.clone();
+                let msub = menu_subclassed.clone();
                 let fw = flyout_weak.clone();
                 let ot = on_toggle.clone();
                 let os = on_settings.clone();
@@ -2017,11 +2024,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                                     }
                                 }
                             });
-                            win_native::subclass_menu_hide_on_focus_loss(
-                                hwnd,
-                                hide_cb,
-                                opr.clone(),
-                            );
+                            // Subclass'нуть wndproc меню только один раз (окно переиспользуется).
+                            if !msub.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                win_native::subclass_menu_hide_on_focus_loss(
+                                    hwnd,
+                                    hide_cb,
+                                    opr.clone(),
+                                );
+                            }
                             win_native::show_menu_window(hwnd, x, y, phys_w, phys_h);
                         }
                     }
