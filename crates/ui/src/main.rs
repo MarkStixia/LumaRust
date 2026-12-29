@@ -607,14 +607,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         flyout.set_theme(theme);
         flyout.set_linked(c.link_default);
         flyout.set_night_active(c.sub_zero);
-        flyout.set_reset_enabled(true);
-        // Лунка в футере: активна, если хоть один монитор уже в Sub-Zero (< 0%).
+        // Лунка в футере + Reset: активны, если хоть один монитор уже в Sub-Zero (< 0%),
+        // т.е. есть программное затемнение, которое можно сбросить.
         let any_night = items
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .any(|it| it.brightness < 0.0);
         flyout.set_any_night(any_night);
+        flyout.set_reset_enabled(any_night);
     }
     refresh();
 
@@ -1060,6 +1061,16 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             }
         }
         refresh_night();
+        // Синхронизируем лунку и Reset после переключения night/sub-zero.
+        let any_night = items_night
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|it| it.brightness < 0.0);
+        if let Some(f) = flyout_night.upgrade() {
+            f.set_any_night(any_night);
+            f.set_reset_enabled(any_night);
+        }
         tracing::info!("night/sub-zero toggled: {night}");
     });
 
@@ -1103,8 +1114,10 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             model.set_row_data(i, item);
         }
         // Лунка в футере подсвечивается, когда хотя бы один монитор ушёл в Sub-Zero.
+        // Reset активен при том же условии (есть что сбрасывать).
         if let Some(f) = flyout_link_bright.upgrade() {
             f.set_any_night(any_night);
+            f.set_reset_enabled(any_night);
         }
 
         let linked = flyout_link_bright
@@ -1160,6 +1173,17 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 }
             }
         });
+    });
+
+    // × в шапке flyout: скрыть окно и освободить working set (как при focus loss).
+    let flyout_hide_btn = flyout.as_weak();
+    flyout.on_hide_clicked(move || {
+        if let Some(f) = flyout_hide_btn.upgrade() {
+            tracing::info!("flyout_hide: hidden via header × button");
+            let _ = f.window().hide();
+        }
+        #[cfg(target_os = "windows")]
+        win_native::trim_working_set();
     });
 
     // --- Windows: DWM backdrop, toolwindow flyout, autostart, трей + hotkey'и ---
