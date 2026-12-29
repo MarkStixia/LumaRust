@@ -55,6 +55,7 @@ impl ComGuard {
         });
 
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        tracing::info!(hr = %hr.0, "wmi step: CoInitializeEx done");
         let owns = hr == S_OK || hr == S_FALSE;
         if !owns && hr != RPC_E_CHANGED_MODE {
             return Err(windows::core::Error::from_hresult(hr));
@@ -83,7 +84,9 @@ pub struct WmiMonitor {
 }
 
 unsafe fn connect() -> windows::core::Result<IWbemServices> {
+    tracing::info!("wmi step: CoCreateInstance(WbemLocator)");
     let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)?;
+    tracing::info!("wmi step: ConnectServer(ROOT\\WMI)");
     locator.ConnectServer(
         &BSTR::from("ROOT\\WMI"),
         &BSTR::from(""),
@@ -99,6 +102,7 @@ unsafe fn connect() -> windows::core::Result<IWbemServices> {
 pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor>> {
     let _com = ComGuard::new()?;
     let services = connect()?;
+    tracing::info!("wmi step: ExecQuery(WmiMonitorBrightness)");
     let set = services.ExecQuery(
         &BSTR::from("WQL"),
         &BSTR::from("SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness"),
@@ -107,10 +111,12 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
     )?;
     let mut out = Vec::new();
     let mut objs: [Option<IWbemClassObject>; 1] = [None];
+    let mut iter = 0u32;
     loop {
         let mut fetched: u32 = 0;
         // ltimeout = -1 (ожидать бесконечно); fetched определяет конец выборки.
         let _hr = set.Next(-1, &mut objs, &mut fetched);
+        tracing::info!(iter, fetched, "wmi step: Next done");
         if fetched == 0 {
             break;
         }
@@ -118,7 +124,9 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
 
         let mut inst_var = VARIANT::default();
         obj.Get(&BSTR::from("InstanceName"), 0, &mut inst_var, None, None)?;
+        tracing::info!("wmi step: Get(InstanceName) done, converting");
         let instance_name = variant_to_string(&inst_var);
+        tracing::info!(name = %instance_name, "wmi step: InstanceName converted");
 
         let mut cur_var = VARIANT::default();
         obj.Get(
@@ -128,6 +136,8 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
             None,
             None,
         )?;
+        tracing::info!("wmi step: Get(CurrentBrightness) done");
+        iter += 1;
 
         out.push(WmiMonitor {
             instance_name,
