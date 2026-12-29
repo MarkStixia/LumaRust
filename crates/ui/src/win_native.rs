@@ -646,6 +646,9 @@ unsafe extern "system" fn settings_wndproc(
             if ex & WS_EX_TOOLWINDOW.0 == 0 || ex & WS_EX_APPWINDOW.0 != 0 {
                 set_toolwindow_style_early(hwnd);
             }
+            // Форс-центрирование на work area монитора с курсором (перебиваем
+            // дефолтную позицию winit/Slint — иначе окно в левом-верхнем углу).
+            center_settings_position(hwnd);
             // Sun-иконка: WM_SETICON перебивает дефолтную winit-иконку. Кеш HICON —
             // дёргать create_app_icon на каждом poschange дорого.
             let icon = cached_sun_icon();
@@ -655,6 +658,7 @@ unsafe extern "system" fn settings_wndproc(
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(W(0)), Some(LPARAM(icon.0 as isize)));
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(W(1)), Some(LPARAM(icon.0 as isize)));
             }
+            tracing::debug!("settings wndproc: exstyle={:#x} centered+icon applied", ex);
         }
         _ => {}
     }
@@ -859,6 +863,38 @@ pub fn focus_and_center_settings(hwnd: HWND) {
             h,
             "settings centered on cursor monitor work area"
         );
+    }
+}
+
+/// Центрирует окно Settings на work area монитора под курсором (position-only,
+/// без foreground/restore). Вызывается из subclass на WM_WINDOWPOSCHANGED, чтобы
+/// перебить дефолтную позицию winit/Slint (окно иначе висит в левом-верхнем углу).
+/// Guard: двигает только если реально смещено — иначе рекурсия WM_WINDOWPOSCHANGED.
+pub fn center_settings_position(hwnd: HWND) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut work = RECT::default();
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            work = mi.rcWork;
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let avail_w = (work.right - work.left).max(w);
+        let avail_h = (work.bottom - work.top).max(h);
+        let cx = work.left + (avail_w - w) / 2;
+        let cy = work.top + (avail_h - h) / 2;
+        // Двигаем только если окно реально не в целевой позиции (защита от рекурсии).
+        if r.left != cx || r.top != cy {
+            SetWindowPos(hwnd, Some(HWND_TOP), cx, cy, w, h, SWP_NOACTIVATE);
+        }
     }
 }
 
