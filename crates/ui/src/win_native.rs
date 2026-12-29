@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -30,11 +30,11 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GetCursorPos, GetWindowLongPtrW,
+    CallWindowProcW, DefWindowProcW, EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
@@ -435,6 +435,43 @@ pub fn show_menu_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         tracing::info!(x, y, phys_w, phys_h, "menu_show: positioned + shown");
+    }
+}
+
+/// Центрировать окно Settings на work area монитора с курсором + перевести в
+/// foreground (SW_RESTORE + HWND_TOP + SetForegroundWindow). Вызывается при
+/// открытии Settings, чтобы окно появлялось в центре экрана пользователя.
+pub fn focus_and_center_settings(hwnd: HWND) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut work = RECT::default();
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            work = mi.rcWork;
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let avail_w = (work.right - work.left).max(w);
+        let avail_h = (work.bottom - work.top).max(h);
+        let cx = work.left + (avail_w - w) / 2;
+        let cy = work.top + (avail_h - h) / 2;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), cx, cy, w, h, SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        tracing::info!(
+            cx,
+            cy,
+            w,
+            h,
+            "settings centered on cursor monitor work area"
+        );
     }
 }
 

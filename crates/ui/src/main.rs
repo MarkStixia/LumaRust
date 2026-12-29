@@ -1051,13 +1051,20 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     // --- Открытие Settings: ленивое создание + показать ---
     let settings_slot_open = settings_slot.clone();
     let make_settings_open = make_settings.clone();
+    let flyout_weak_settings = flyout.as_weak();
     flyout.on_open_settings(move || {
+        let fw = flyout_weak_settings.clone();
         let mut slot = settings_slot_open.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
             *slot = Some(make_settings_open());
         }
         if let Some(s) = slot.as_ref() {
             tracing::info!("settings opened (lazy)");
+            // Блок 4: скрыть flyout при открытии Settings.
+            #[cfg(target_os = "windows")]
+            if let Some(f) = fw.upgrade() {
+                let _ = f.window().hide();
+            }
             let _ = s.show();
             // Win11: dark mode + backdrop применяются после show(), когда HWND реален
             // (ленивое создание: до show() HWND ещё не существует).
@@ -1066,6 +1073,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 let dark = s.get_theme() == 0;
                 let mica = win_native::apply_settings_backdrop(hwnd, dark);
                 s.set_mica(mica);
+                // Блок 4: центрировать на work area монитора с курсором + в foreground.
+                win_native::focus_and_center_settings(hwnd);
             }
         }
     });
@@ -1457,9 +1466,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let on_settings: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let settings_slot = settings_slot.clone();
             let make_settings = make_settings.clone();
+            let flyout_weak = flyout.as_weak();
             move || {
                 let slot = settings_slot.clone();
                 let mk = make_settings.clone();
+                let fw = flyout_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
                     if g.is_none() {
@@ -1467,7 +1478,19 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     }
                     if let Some(s) = g.as_ref() {
                         tracing::info!("tray menu: show settings");
+                        // Блок 4: скрыть flyout + центрировать Settings на мониторе курсора.
+                        #[cfg(target_os = "windows")]
+                        if let Some(f) = fw.upgrade() {
+                            let _ = f.window().hide();
+                        }
                         let _ = s.window().show();
+                        #[cfg(target_os = "windows")]
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                            let dark = s.get_theme() == 0;
+                            let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                            s.set_mica(mica);
+                            win_native::focus_and_center_settings(hwnd);
+                        }
                     }
                 });
             }
