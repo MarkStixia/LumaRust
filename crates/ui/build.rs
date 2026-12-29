@@ -167,8 +167,9 @@ fn main() {
             }
         }
         // На macOS cross-compile rc.exe может быть недоступен — не ломаем сборку.
-        if let Err(e) = res.compile() {
-            println!("cargo:warning=winresource compile failed: {e}");
+        match res.compile() {
+            Ok(()) => println!("cargo:warning=winresource compile OK (icon embedded)"),
+            Err(e) => println!("cargo:warning=winresource compile failed: {e}"),
         }
     }
 }
