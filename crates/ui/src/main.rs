@@ -82,6 +82,9 @@ struct Cli {
     /// MockBackend: preview without real hardware.
     #[arg(long, global = true)]
     mock: bool,
+    /// QA: показать окно в уже запущенном GUI — flyout | settings:0|1|2 | tray-menu.
+    #[arg(long, value_name = "TARGET", hide = true)]
+    ui_show: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1738,6 +1741,41 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 });
             }
         });
+        // QA IPC: TCP-слушатель команд `--ui-show` от отдельного процесса-клиента.
+        {
+            let ot = on_toggle.clone();
+            let os = on_settings.clone();
+            let ocm = on_context_menu.clone();
+            let slot = settings_slot.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let listener = match std::net::TcpListener::bind(("127.0.0.1", UI_SHOW_PORT)) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::warn!(error = %e, port = UI_SHOW_PORT, "ui-show listener bind failed");
+                        return;
+                    }
+                };
+                tracing::info!(port = UI_SHOW_PORT, "ui-show listener ready");
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let mut buf = [0u8; 64];
+                    let n = match s.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    let target = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                    let res = dispatch_ui_target(
+                        &target,
+                        ot.clone(),
+                        os.clone(),
+                        ocm.clone(),
+                        slot.clone(),
+                    );
+                    let _ = writeln!(s, "{}", if res.is_ok() { "ok" } else { "err" });
+                }
+            });
+        }
         let _tray_handle = monitor_core::windows::tray::spawn(
             backend.clone(),
             handle_tray,
@@ -1887,6 +1925,42 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| write_panic_to_log(info)));
 }
 
+/// Порт TCP-моста команд `--ui-show` (клиент-процесс -> запущенный GUI).
+const UI_SHOW_PORT: u16 = 47831;
+
+/// Разобрать цель `--ui-show` и показать соответствующее окно в GUI.
+#[cfg(target_os = "windows")]
+fn dispatch_ui_target(
+    target: &str,
+    on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_settings: Arc<dyn Fn() + Send + Sync>,
+    on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    settings_slot: Arc<SendSync<Mutex<Option<Settings>>>>,
+) -> anyhow::Result<()> {
+    match target {
+        "flyout" => on_toggle(),
+        "tray-menu" => {
+            let (cx, cy) = win_native::cursor_pos();
+            on_context_menu(cx, cy);
+        }
+        t if t.starts_with("settings:") => {
+            let tab: i32 = t["settings:".len()..]
+                .parse()
+                .with_context(|| format!("invalid settings tab: {t}"))?;
+            on_settings();
+            let slot = settings_slot.clone();
+            slint::invoke_from_event_loop(move || {
+                if let Some(s) = slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    s.set_tab(tab);
+                }
+            })
+            .context("invoke_from_event_loop failed")?;
+        }
+        other => anyhow::bail!("unknown --ui-show target: {other}"),
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     init_logging();
     install_panic_hook();
@@ -1898,6 +1972,21 @@ fn main() -> anyhow::Result<()> {
         // Диагностика: пишем отчёт в %LOCALAPPDATA%\LumaRust\diagnose.txt, GUI не запускаем.
         tracing::info!("diagnose mode");
         return run_diagnose();
+    }
+    if let Some(target) = cli.ui_show.as_deref() {
+        // QA-режим: команда уже запущенному GUI показать окно; свой GUI не создаём.
+        use std::io::{Read, Write};
+        tracing::info!(%target, port = UI_SHOW_PORT, "ui-show: connecting to running GUI");
+        let mut s =
+            std::net::TcpStream::connect(("127.0.0.1", UI_SHOW_PORT)).with_context(|| {
+                format!("connect to running GUI at 127.0.0.1:{UI_SHOW_PORT} (is LumaRust running?)")
+            })?;
+        writeln!(s, "{target}")?;
+        s.flush()?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp)?;
+        println!("ui-show {target}: {}", resp.trim());
+        return Ok(());
     }
     if let Some(req) = request_from_cli(&cli)? {
         // Консольный режим: Slint UI не запускаем.
