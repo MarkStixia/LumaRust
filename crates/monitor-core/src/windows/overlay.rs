@@ -370,6 +370,12 @@ unsafe fn apply_command(cmd: OverlayCmd) {
                 // исключительно смена alpha на уже видимом окне: ни ShowWindow,
                 // ни HideWindow, ни SetWindowPos/InvalidateRect. Это убирает чёрное
                 // мерцание при движении ползунка и при первом показе.
+                tracing::info!(
+                    monitor = %id,
+                    brightness,
+                    alpha,
+                    "overlay alpha step (без ShowWindow/Hide)"
+                );
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
             }
         }
