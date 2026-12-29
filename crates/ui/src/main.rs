@@ -1601,6 +1601,49 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 });
             }
         });
+        // QA: программно эмитировать night-toggled (как клик по пилюле «Ночь»).
+        let on_night: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let flyout_weak = flyout.as_weak();
+            Arc::new(move || {
+                let fw = flyout_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(f) = fw.upgrade() {
+                        // Как в .slint: night-active = !night-active; night-toggled();
+                        let next = !f.get_night_active();
+                        f.set_night_active(next);
+                        f.invoke_night_toggled();
+                        tracing::info!(night = next, "qa: night-toggled emitted");
+                    }
+                });
+            })
+        });
+        // QA: диспатч синтетического клика по пилюле «Ночь» — точь-в-точь путь
+        // реального клика (dispatch_event -> process_mouse_input -> item_rc.borrow()
+        // удерживается через весь колбэк night-toggled -> refresh()).
+        let on_night_click: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let flyout_weak = flyout.as_weak();
+            Arc::new(move || {
+                let fw = flyout_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(f) = fw.upgrade() {
+                        let h = f.get_flyout_height();
+                        // Центр пилюли «Ночь / Sub-Zero» в локальных logical px окна:
+                        // footer padding-left 12 + VL padding 8 = 20; ширина пилюли ~140.
+                        let pos = slint::LogicalPosition::new(90.0, h - 26.0);
+                        let win = f.window();
+                        win.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                            position: pos,
+                            button: slint::platform::PointerEventButton::Left,
+                        });
+                        win.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                            position: pos,
+                            button: slint::platform::PointerEventButton::Left,
+                        });
+                        tracing::info!(h, "qa: night-click dispatched");
+                    }
+                });
+            })
+        });
         let on_change_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
         let (inc, dec, rst) = {
             let c = cfg_lock(&cfg);
@@ -1803,6 +1846,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             let of = on_force_flyout.clone();
             let os = on_settings.clone();
             let ocm = on_context_menu.clone();
+            let on = on_night.clone();
+            let onc = on_night_click.clone();
             let slot = settings_slot.clone();
             std::thread::spawn(move || {
                 use std::io::{Read, Write};
@@ -1827,6 +1872,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         of.clone(),
                         os.clone(),
                         ocm.clone(),
+                        on.clone(),
+                        onc.clone(),
                         slot.clone(),
                     );
                     let _ = writeln!(s, "{}", if res.is_ok() { "ok" } else { "err" });
@@ -1992,6 +2039,8 @@ fn dispatch_ui_target(
     on_force_flyout: Arc<dyn Fn() + Send + Sync>,
     on_settings: Arc<dyn Fn() + Send + Sync>,
     on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    on_night: Arc<dyn Fn() + Send + Sync>,
+    on_night_click: Arc<dyn Fn() + Send + Sync>,
     settings_slot: Arc<SendSync<Mutex<Option<Settings>>>>,
 ) -> anyhow::Result<()> {
     match target {
@@ -1999,6 +2048,18 @@ fn dispatch_ui_target(
             // QA: закрепить flyout (без автоскрытия по потере фокуса) и показать.
             win_native::set_qa_flyout_pin(true);
             on_force_flyout();
+        }
+        "night" => {
+            // QA: эмитировать night-toggled (клик «Ночь / Sub-Zero») с закреплённым flyout.
+            win_native::set_qa_flyout_pin(true);
+            on_force_flyout();
+            on_night();
+        }
+        "night-click" => {
+            // QA: синтетический клик по пилюле (полный dispatch-путь реального клика).
+            win_native::set_qa_flyout_pin(true);
+            on_force_flyout();
+            on_night_click();
         }
         "tray-menu" => {
             let (cx, cy) = win_native::cursor_pos();
@@ -2024,6 +2085,10 @@ fn dispatch_ui_target(
 
 fn main() -> anyhow::Result<()> {
     init_logging();
+    // Принудительный backtrace при панике (иначе в логе только "disabled backtrace").
+    if std::env::var("RUST_BACKTRACE").is_err() {
+        std::env::set_var("RUST_BACKTRACE", "full");
+    }
     install_panic_hook();
 
     tracing::info!("main start");

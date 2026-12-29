@@ -1,0 +1,4579 @@
+
+===== Cargo.toml =====
+[workspace]
+resolver = "2"
+members = ["crates/monitor-core", "crates/daemon", "crates/cli", "crates/ui"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+===== crates/cli/Cargo.toml =====
+[package]
+name = "lumarust-cli"
+version = "0.15.0"
+edition = "2021"
+description = "LumaRust CLI client: управление яркостью мониторов через daemon IPC"
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+lumarust-daemon = { path = "../daemon" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+===== crates/daemon/Cargo.toml =====
+[package]
+name = "lumarust-daemon"
+version = "0.15.0"
+edition = "2021"
+description = "LumaRust daemon: владелец бэкенда мониторов, IPC-сервер и конфиг"
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+===== crates/monitor-core/Cargo.toml =====
+[package]
+name = "monitor-core"
+version = "0.15.0"
+edition = "2021"
+description = "Monitor discovery and brightness control core (DDC/CI, WMI, SDR white level) for twinkle-rs"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Devices_Display",
+    "Win32_System_Com",
+    "Win32_Security",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_ColorSystem",
+] }
+===== crates/monitor-core/src/windows/mod.rs =====
+//! Реальный Windows-backend: DDC/CI (dxva2), WMI `root\wmi`, HDR SDR white level.
+//!
+//! Весь Win32-код изолирован в подмодулях [`ddc`], [`display`], [`wmi`] и обёрнут
+//! в `tokio::task::spawn_blocking`, чтобы не блокировать async-рантайм. Unsafe-участок
+//! минимален и сосредоточен в тонких RAII-обёртках.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use tokio::task;
+
+use crate::backend::{BackendError, MonitorBackend};
+use crate::models::{BackendKind, BrightnessRange, ConnectionType, MonitorId, MonitorInfo};
+
+mod ddc;
+mod display;
+mod gamma;
+pub mod hotkeys;
+mod overlay;
+pub mod tray;
+mod wmi;
+
+pub use gamma::GammaBackend;
+pub use overlay::{OverlayCmd, OverlayManager};
+
+/// Бэкенд поверх реальных Win32-вызовов (DDC/CI + WMI + SDR white level +
+/// программное затемнение: overlay / gamma ramp).
+pub struct WindowsBackend {
+    /// Программные оверлеи (выделенный Win32-поток с message loop).
+    overlay: Arc<OverlayManager>,
+    /// Gamma ramp (SetDeviceGammaRamp, SDR only) per-monitor.
+    gamma: Arc<GammaBackend>,
+    /// Мониторы с включённым gamma ramp (device_path `\\.\DISPLAYn` или полный id).
+    /// Interior mutability: переключение из Settings-UI без `&mut self`.
+    gamma_devices: Mutex<HashSet<String>>,
+    /// Sub-Zero: при яркости 0 дополнительно затемняем оверлеем ниже аппаратного 0%.
+    sub_zero: AtomicBool,
+    /// Кэш яркости программных оверлеев (аппаратно не читается).
+    software_brightness: Arc<Mutex<HashMap<String, u8>>>,
+}
+
+impl std::fmt::Debug for WindowsBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsBackend")
+            .field("sub_zero", &self.sub_zero.load(Ordering::Relaxed))
+            .field(
+                "gamma_devices",
+                &self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl WindowsBackend {
+    pub fn new() -> Self {
+        Self {
+            overlay: Arc::new(OverlayManager::new()),
+            gamma: Arc::new(GammaBackend::new()),
+            gamma_devices: Mutex::new(HashSet::new()),
+            sub_zero: AtomicBool::new(false),
+            software_brightness: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Включить gamma ramp для мониторов из конфига (id или device_path).
+    pub fn set_gamma_devices(&self, devices: HashSet<String>) {
+        let mut guard = self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
+        guard.extend(devices);
+    }
+
+    /// Переключить gamma ramp одного монитора (Settings → "Gamma LUT").
+    pub fn set_gamma_device(&self, id: &str, on: bool) {
+        let mut guard = self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner());
+        if on {
+            guard.insert(id.to_owned());
+        } else {
+            guard.remove(id);
+        }
+    }
+
+    /// Включить/выключить sub-zero затемнение.
+    pub fn set_sub_zero(&self, on: bool) {
+        self.sub_zero.store(on, Ordering::Relaxed);
+    }
+
+    fn cached_brightness(&self, id: &str) -> Option<u8> {
+        self.software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    fn cache_brightness(&self, id: &str, value: u8) {
+        self.software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_owned(), value);
+    }
+
+    fn cached_brightness_map(&self) -> HashMap<String, u8> {
+        self.software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Wide (UTF-16) буфер -> String до первого NUL.
+pub(crate) fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Конвертировать Win32-код ошибки (`GetLastError`) в `Error`.
+///
+/// Сырой код нельзя класть в `HRESULT` напрямую: Win32-ошибки должны проходить
+/// через `HRESULT_FROM_WIN32`, т.е. получать флаг `0x8007xxxx` (facility Win32).
+/// `WIN32_ERROR::to_hresult()` делает это корректно (`(code & 0xFFFF) | 0x80070000`).
+pub(crate) fn win32_error(code: i32) -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::WIN32_ERROR(code as u32))
+}
+
+fn backend_io<E: std::fmt::Display>(e: E) -> BackendError {
+    BackendError::Io(e.to_string())
+}
+
+/// Нормализация аппаратного значения яркости (0..=max) в 0..=100.
+fn normalize(raw: u32, max: u32) -> u8 {
+    if max == 0 {
+        return 0;
+    }
+    ((raw.saturating_mul(100)) / max).min(100) as u8
+}
+
+/// Обратно: 0..=100 в аппаратное значение 0..=max.
+fn denormalize(value: u8, max: u32) -> u32 {
+    (value as u32 * max) / 100
+}
+
+fn split_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once('|')
+}
+
+fn not_found(id: &str) -> BackendError {
+    BackendError::NotFound(id.to_string())
+}
+
+/// Изменить яркость всех мониторов на `delta` (кламп 0..=100).
+/// Используется глобальными hotkey'ами и tray-меню.
+pub(crate) async fn adjust_all(backend: &Arc<dyn MonitorBackend>, delta: i8) {
+    let monitors = match backend.list_monitors().await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(%e, "adjust_all: list_monitors failed");
+            return;
+        }
+    };
+    for m in &monitors {
+        let cur = m.current_brightness as i8;
+        let next = (cur + delta).clamp(0, 100) as u8;
+        if let Err(e) = backend.set_brightness(&m.id, next).await {
+            tracing::warn!(%e, id = %m.id.0, "adjust_all: set_brightness failed");
+        }
+    }
+}
+
+/// Собрать список мониторов: DDC/CI + WMI, с дедупликацией встроенных панелей.
+fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
+    // DDC/CI может не ответить вовсе (dxva2 недоступен, нет MCCS-мониторов) —
+    // изолируем ошибку и продолжаем со WMI/SDR/overlay, а не роняем весь список.
+    let ddcci = match unsafe { ddc::enumerate() } {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "DDC/CI enumerate failed; continuing with WMI/SDR/overlay");
+            Vec::new()
+        }
+    };
+    // WMI может отсутствовать на десктопах без встроенной панели — не фатально.
+    let wmi_list = match unsafe { wmi::enumerate_wmi_brightness() } {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "WMI enumerate failed (WBEM_E_NOT_SUPPORTED / RPC_E_TOO_LATE на десктопах)"
+            );
+            Vec::new()
+        }
+    };
+    let wmi_upper: Vec<String> = wmi_list
+        .iter()
+        .map(|m| m.instance_name.to_uppercase())
+        .collect();
+
+    let mut result: Vec<MonitorInfo> = Vec::new();
+
+    for mon in ddcci {
+        // Дедупликация DDC/CI ↔ WMI. Встроенная панель часто видна обоими способами;
+        // чтобы не дублировать её в списке, склеиваем пару по EDID product code:
+        // DDC/CI-монитор, чей product code встречается в InstanceName WMI-панели, —
+        // та же физическая панель и управляется через WMI.
+        //
+        // Два одинаковых внешних монитора одной модели НЕ склеиваются: у них разные
+        // device_path, и они не встречаются в WMI (`WmiMonitorBrightness` существует
+        // только для встроенных панелей), поэтому оба остаются в списке как DDC/CI.
+        let code_hex = mon.edid_product_code.map(|c| format!("{:04X}", c));
+        let is_wmi_panel = code_hex
+            .as_deref()
+            .is_some_and(|code| wmi_upper.iter().any(|inst| inst.contains(code)));
+        if is_wmi_panel {
+            continue;
+        }
+
+        let max = mon.max.max(1);
+        // Приоритет friendly-name (DisplayConfig/EDID-модель) над физическим
+        // описанием: "Dell U2720Q" полезнее "Generic PnP Monitor".
+        let name = if !mon.friendly_name.is_empty() {
+            mon.friendly_name.clone()
+        } else if !mon.description.is_empty() {
+            mon.description.clone()
+        } else {
+            "Monitor".to_string()
+        };
+
+        result.push(MonitorInfo {
+            id: MonitorId::new(mon.id.clone()),
+            name,
+            connection: ConnectionType::DdcCi,
+            range: BrightnessRange {
+                min: 0,
+                max: max.min(255) as u8,
+            },
+            current_brightness: normalize(mon.current, max),
+            supported_vcp_codes: vec![ddc::BRIGHTNESS_VCP, ddc::CONTRAST_VCP],
+            needs_normalization: max != 100,
+            backend_kind: BackendKind::Hardware,
+        });
+    }
+
+    for w in wmi_list {
+        result.push(MonitorInfo {
+            id: MonitorId::new(format!("wmi|{}", w.instance_name)),
+            name: wmi_display_name(&w.instance_name),
+            connection: ConnectionType::Wmi,
+            range: BrightnessRange { min: 0, max: 100 },
+            current_brightness: w.current_brightness,
+            supported_vcp_codes: vec![],
+            needs_normalization: false,
+            backend_kind: BackendKind::Hardware,
+        });
+    }
+
+    // HDR-панели с SDR white level (DisplayConfig), если не покрыты DDC/CI.
+    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
+    let ddcci_paths: Vec<String> = result
+        .iter()
+        .filter(|m| m.connection == ConnectionType::DdcCi)
+        .filter_map(|m| m.id.0.strip_prefix("ddcci|").map(str::to_string))
+        .collect();
+    for d in displays {
+        if ddcci_paths.iter().any(|p| p == &d.device_path) {
+            continue;
+        }
+        // get_sdr_white_level отвечает только на HDR-панелях; SDR-мониторы отсеиваются.
+        let level = match unsafe { display::get_sdr_white_level(&d) } {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(
+                    device = %d.device_path,
+                    error = %e,
+                    "get_sdr_white_level failed (не HDR-панель или DisplayConfig недоступен)"
+                );
+                continue;
+            }
+        };
+        let name = if !d.friendly_name.is_empty() {
+            d.friendly_name.clone()
+        } else {
+            d.device_path.clone()
+        };
+        result.push(MonitorInfo {
+            id: MonitorId::new(format!("sdr|{}", d.device_path)),
+            name,
+            connection: ConnectionType::SdrWhiteLevel,
+            range: BrightnessRange { min: 0, max: 100 },
+            current_brightness: normalize(level, 1000),
+            supported_vcp_codes: vec![],
+            needs_normalization: true,
+            backend_kind: BackendKind::Hardware,
+        });
+    }
+
+    tracing::info!(
+        count = result.len(),
+        "list_monitors_blocking: hardware monitors collected"
+    );
+    for m in &result {
+        tracing::info!(
+            name = %m.name,
+            ?m.backend_kind,
+            brightness = m.current_brightness,
+            id = %m.id.0,
+            "hardware monitor"
+        );
+    }
+    Ok(result)
+}
+
+/// Список мониторов + программные оверлеи для дисплеев без аппаратного управления.
+///
+/// Источник дисплеев для `[SW]`-фолбэка — `EnumDisplayMonitors` (надёжнее
+/// `QueryDisplayConfig`: работает даже когда DisplayConfig не отвечает). Каждый
+/// активный `HMONITOR`, не покрытый DDC/CI / WMI / SDR, обязательно попадает в
+/// список как `BackendKind::SoftwareOverlay` — на системе с подключённым
+/// дисплеем `list_monitors()` не должен возвращать пустой список.
+fn list_monitors_with_overlay(
+    cache: HashMap<String, u8>,
+) -> Result<Vec<MonitorInfo>, BackendError> {
+    let mut result = list_monitors_blocking()?;
+
+    // Аппаратные device_path / szDevice, уже покрытые DDC/CI / WMI / SDR.
+    let hardware_paths: HashSet<String> = result
+        .iter()
+        .filter_map(|m| m.id.0.split_once('|').map(|(_, d)| d.to_owned()))
+        .collect();
+    // DDC/CI-мониторы могут иметь id по описанию (когда DisplayConfig не ответил) —
+    // собираем и их, чтобы не задублировать [SW]-оверлеем.
+    let ddcci_descriptions: Vec<String> = result
+        .iter()
+        .filter(|m| m.id.0.starts_with("ddcci|"))
+        .filter_map(|m| m.id.0.strip_prefix("ddcci|").map(str::to_string))
+        .collect();
+
+    let wmi_list = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
+    let handles = unsafe { display::enumerate_monitor_handles() };
+    // DisplayConfig-записи для EDID/friendly-имени [SW]-мониторов (матч по viewGdiDeviceName).
+    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
+
+    let mut overlay_count = 0;
+    for h in &handles {
+        let (sz_device, rc) = match unsafe { display::monitor_info_ex(*h) } {
+            Some(v) => v,
+            None => {
+                tracing::warn!("GetMonitorInfoW failed for an active monitor; skipping overlay");
+                continue;
+            }
+        };
+        tracing::info!(
+            device = %sz_device,
+            rect = format!("{}x{} @({}, {})", rc.right - rc.left, rc.bottom - rc.top, rc.left, rc.top),
+            "monitor handle (overlay scan)"
+        );
+
+        // Покрыт DDC/CI по device_path?
+        if hardware_paths.contains(&sz_device) {
+            continue;
+        }
+        // Покрыт WMI?
+        if wmi_covers(&sz_device, &wmi_list) {
+            continue;
+        }
+        // Покрыт SDR white level?
+        if result
+            .iter()
+            .any(|m| m.id.0 == format!("sdr|{}", sz_device))
+        {
+            continue;
+        }
+        // DDC/CI по описанию (DisplayConfig не ответил): сверяем с физическим описанием.
+        let phys_desc = unsafe {
+            ddc::PhysicalMonitors::acquire(*h)
+                .map(|p| p.description())
+                .unwrap_or_default()
+        };
+        if !phys_desc.is_empty() && ddcci_descriptions.iter().any(|d| d == &phys_desc) {
+            continue;
+        }
+
+        let id = format!("overlay|{}", sz_device);
+        // Реальное имя из DisplayConfig (EDID/friendly), матч по viewGdiDeviceName == szDevice.
+        let friendly = displays
+            .iter()
+            .find(|d| {
+                (!d.gdi_device_name.is_empty() && d.gdi_device_name == sz_device)
+                    || (!d.device_path.is_empty() && d.device_path == sz_device)
+            })
+            .map(|d| d.friendly_name.clone())
+            .unwrap_or_default();
+        let name = if !friendly.is_empty() {
+            friendly
+        } else if !sz_device.is_empty() {
+            sz_device.clone()
+        } else {
+            "Display".to_string()
+        };
+        result.push(MonitorInfo {
+            id: MonitorId::new(id.clone()),
+            name,
+            connection: ConnectionType::Overlay,
+            range: BrightnessRange { min: 0, max: 100 },
+            current_brightness: cache.get(&id).copied().unwrap_or(100),
+            supported_vcp_codes: vec![],
+            needs_normalization: false,
+            backend_kind: BackendKind::SoftwareOverlay,
+        });
+        overlay_count += 1;
+    }
+
+    tracing::info!(
+        total = result.len(),
+        overlays = overlay_count,
+        handles = handles.len(),
+        "list_monitors_with_overlay: final monitor list"
+    );
+    for m in &result {
+        tracing::info!(
+            name = %m.name,
+            ?m.backend_kind,
+            brightness = m.current_brightness,
+            id = %m.id.0,
+            "final monitor"
+        );
+    }
+
+    if result.is_empty() {
+        tracing::error!(
+            "list_monitors returned EMPTY: no HMONITOR from EnumDisplayMonitors and no DDC/CI/WMI/SDR monitors"
+        );
+    }
+
+    Ok(result)
+}
+
+/// Эвристика: WMI-панель покрывает данный дисплей (иначе — добавляем overlay).
+/// InstanceName WMI обычно содержит идентификатор дисплея (например `DISPLAY1`).
+fn wmi_covers(device_path: &str, wmi_list: &[wmi::WmiMonitor]) -> bool {
+    let tail = device_path
+        .rsplit('\\')
+        .next()
+        .unwrap_or(device_path)
+        .to_uppercase();
+    if tail.is_empty() {
+        return false;
+    }
+    wmi_list
+        .iter()
+        .any(|w| w.instance_name.to_uppercase().contains(&tail))
+}
+
+/// Имя встроенной панели из WMI InstanceName (выцепляем сегмент с моделью).
+fn wmi_display_name(instance_name: &str) -> String {
+    instance_name
+        .split('\\')
+        .rev()
+        .find(|s| !s.is_empty() && s.chars().any(|c| c.is_alphanumeric()))
+        .unwrap_or(instance_name)
+        .to_string()
+}
+
+fn get_brightness_blocking(id: &str) -> Result<u8, BackendError> {
+    let (kind, value) = split_id(id).ok_or_else(|| not_found(id))?;
+    match kind {
+        "wmi" => {
+            let monitors = unsafe { wmi::enumerate_wmi_brightness() }.map_err(backend_io)?;
+            monitors
+                .into_iter()
+                .find(|m| m.instance_name == value)
+                .map(|m| m.current_brightness)
+                .ok_or_else(|| not_found(id))
+        }
+        "ddcci" => {
+            let monitors = unsafe { ddc::enumerate() }.map_err(backend_io)?;
+            let mon = monitors
+                .into_iter()
+                .find(|m| m.id == id)
+                .ok_or_else(|| not_found(id))?;
+            let max = mon.max.max(1);
+            Ok(normalize(mon.current, max))
+        }
+        "sdr" => {
+            let displays = unsafe { display::enumerate_displays() }.map_err(backend_io)?;
+            let entry = displays
+                .into_iter()
+                .find(|d| d.device_path == value)
+                .ok_or_else(|| not_found(id))?;
+            let level = unsafe { display::get_sdr_white_level(&entry) }.map_err(backend_io)?;
+            Ok(normalize(level, 1000))
+        }
+        _ => Err(not_found(id)),
+    }
+}
+
+fn set_brightness_blocking(id: &str, value: u8) -> Result<(), BackendError> {
+    let (kind, val) = split_id(id).ok_or_else(|| not_found(id))?;
+    match kind {
+        "wmi" => unsafe { wmi::set_wmi_brightness(val, value) }.map_err(backend_io),
+        "ddcci" => {
+            // val — szDevice (`\\.\DISPLAY1`) из id "ddcci|\\.\DISPLAY1". Прямой
+            // вызов по HMONITOR вместо полного ddc::enumerate() на каждый шаг drag.
+            unsafe { ddc::set_brightness_by_device(val, value) }.map_err(backend_io)
+        }
+        "sdr" => {
+            let displays = unsafe { display::enumerate_displays() }.map_err(backend_io)?;
+            let entry = displays
+                .into_iter()
+                .find(|d| d.device_path == val)
+                .ok_or_else(|| not_found(id))?;
+            let hw = denormalize(value, 1000);
+            unsafe { display::set_sdr_white_level(&entry, hw) }
+                .map_err(|e| BackendError::Transient(e.to_string()))
+        }
+        _ => Err(not_found(id)),
+    }
+}
+
+fn get_vcp_blocking(id: &str, code: u8) -> Result<u8, BackendError> {
+    let (kind, _) = split_id(id).ok_or_else(|| not_found(id))?;
+    match kind {
+        "ddcci" => {
+            let monitors = unsafe { ddc::enumerate() }.map_err(backend_io)?;
+            let mon = monitors
+                .into_iter()
+                .find(|m| m.id == id)
+                .ok_or_else(|| not_found(id))?;
+            let (current, _) = unsafe { ddc::get_vcp(mon.phys.first_handle(), code) }
+                .map_err(|e| BackendError::Transient(e.to_string()))?;
+            Ok(current as u8)
+        }
+        "wmi" => Err(BackendError::Unsupported(id.to_string())),
+        _ => Err(not_found(id)),
+    }
+}
+
+fn set_vcp_blocking(id: &str, code: u8, value: u8) -> Result<(), BackendError> {
+    let (kind, _) = split_id(id).ok_or_else(|| not_found(id))?;
+    match kind {
+        "ddcci" => {
+            let monitors = unsafe { ddc::enumerate() }.map_err(backend_io)?;
+            let mon = monitors
+                .into_iter()
+                .find(|m| m.id == id)
+                .ok_or_else(|| not_found(id))?;
+            unsafe {
+                let handle = mon.phys.first_handle();
+                ddc::set_vcp(handle, code, value as u32)
+                    .map_err(|e| BackendError::Transient(e.to_string()))?;
+            }
+            Ok(())
+        }
+        "wmi" => Err(BackendError::Unsupported(id.to_string())),
+        _ => Err(not_found(id)),
+    }
+}
+
+#[async_trait]
+impl MonitorBackend for WindowsBackend {
+    async fn list_monitors(&self) -> Result<Vec<MonitorInfo>, BackendError> {
+        let cache = self.cached_brightness_map();
+        task::spawn_blocking(move || list_monitors_with_overlay(cache))
+            .await
+            .map_err(|e| BackendError::Io(e.to_string()))?
+    }
+
+    async fn get_brightness(&self, id: &MonitorId) -> Result<u8, BackendError> {
+        let id = id.0.clone();
+        if id.starts_with("overlay|") {
+            // Программный оверлей: яркость из кэша (аппаратно не читается).
+            return Ok(self.cached_brightness(&id).unwrap_or(100));
+        }
+        task::spawn_blocking(move || get_brightness_blocking(&id))
+            .await
+            .map_err(|e| BackendError::Io(e.to_string()))?
+    }
+
+    async fn set_brightness(&self, id: &MonitorId, value: u8) -> Result<(), BackendError> {
+        let id = id.0.clone();
+
+        // Чисто программный оверлей-монитор.
+        if id.starts_with("overlay|") {
+            self.overlay
+                .set_brightness(&MonitorId::new(id.clone()), value);
+            self.cache_brightness(&id, value);
+            return Ok(());
+        }
+
+        // Аппаратный монитор: device_path — часть id после первого '|'.
+        let device = id
+            .rsplit_once('|')
+            .map(|(_, d)| d.to_owned())
+            .unwrap_or_default();
+
+        // Gamma ramp (опция per-monitor) — вместо оверлея, если включена.
+        let gamma_on = {
+            let guard = self.gamma_devices.lock().unwrap_or_else(|p| p.into_inner());
+            guard.contains(&device) || guard.contains(&id)
+        };
+        if gamma_on {
+            let gamma = self.gamma.clone();
+            let dev = device.clone();
+            let ok = task::spawn_blocking(move || gamma.set_brightness(&dev, value))
+                .await
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            if ok {
+                self.cache_brightness(&id, value);
+                return Ok(());
+            }
+            tracing::warn!(device = %device, "gamma ramp rejected (HDR/heavy dim), falling back to overlay");
+            self.overlay
+                .set_brightness(&MonitorId::new(id.clone()), value);
+            self.cache_brightness(&id, value);
+            return Ok(());
+        }
+
+        // Аппаратный путь: DDC/CI / WMI / SDR white level.
+        let id_for_task = id.clone();
+        let res = task::spawn_blocking(move || set_brightness_blocking(&id_for_task, value))
+            .await
+            .map_err(|e| BackendError::Io(e.to_string()))?;
+        res?;
+
+        self.cache_brightness(&id, value);
+        Ok(())
+    }
+
+    async fn get_vcp(&self, id: &MonitorId, code: u8) -> Result<u8, BackendError> {
+        let id = id.0.clone();
+        if id.starts_with("overlay|") {
+            return Err(BackendError::Unsupported(id));
+        }
+        task::spawn_blocking(move || get_vcp_blocking(&id, code))
+            .await
+            .map_err(|e| BackendError::Io(e.to_string()))?
+    }
+
+    async fn set_vcp(&self, id: &MonitorId, code: u8, value: u8) -> Result<(), BackendError> {
+        let id = id.0.clone();
+        if id.starts_with("overlay|") {
+            return Err(BackendError::Unsupported(id));
+        }
+        task::spawn_blocking(move || set_vcp_blocking(&id, code, value))
+            .await
+            .map_err(|e| BackendError::Io(e.to_string()))?
+    }
+
+    fn release(&self) {
+        // Оверлеи уничтожаются дропом OverlayManager; LUT восстанавливается дропом GammaBackend.
+    }
+
+    fn reset_software(&self) {
+        self.overlay.reset_all();
+        self.gamma.restore_all();
+        let mut map = self
+            .software_brightness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for v in map.values_mut() {
+            *v = 100;
+        }
+    }
+}
+
+/// Полная диагностика мониторов для `lumarust.exe --diagnose`.
+///
+/// Обходит все слои обнаружения и возвращает человекочитаемый отчёт:
+/// DisplayConfig-выводы (EDID/friendly/GDI-имена), HMONITOR-хендлы с DDC/CI
+/// (число физических мониторов, VCP 0x10, dxva2-фолбэк), WMI-панели и итоговый
+/// список бэкенда (включая [SW]-оверлеи). Вызывается синхронно из CLI-режима.
+#[must_use]
+pub fn diagnose_report() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "LumaRust --diagnose");
+    let _ = writeln!(out, "===================");
+
+    // === 1. DisplayConfig: активные выводы + EDID/friendly/GDI-имена ===
+    let displays = unsafe { display::enumerate_displays() }.unwrap_or_default();
+    let _ = writeln!(out,);
+    let _ = writeln!(out, "[DisplayConfig] {} active path(s)", displays.len());
+    for d in &displays {
+        let _ = writeln!(out, "  device_path       = {}", d.device_path);
+        let _ = writeln!(out, "  friendly_name     = {}", d.friendly_name);
+        let _ = writeln!(out, "  gdi_device_name   = {}", d.gdi_device_name);
+        let _ = writeln!(out, "  edid_product_code = {:04X}", d.edid_product_code);
+    }
+
+    // === 2. HMONITOR + DDC/CI: физические мониторы, VCP 0x10, dxva2-фолбэк ===
+    let handles = unsafe { display::enumerate_monitor_handles() };
+    let _ = writeln!(out,);
+    let _ = writeln!(
+        out,
+        "[HMONITOR / DDC/CI] {} monitor handle(s)",
+        handles.len()
+    );
+    for h in &handles {
+        let (sz_device, rc) = unsafe { display::monitor_info_ex(*h) }.unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  szDevice = {} ({}x{} @({}, {}))",
+            sz_device,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            rc.left,
+            rc.top
+        );
+        match unsafe { ddc::PhysicalMonitors::acquire_with_retry(*h) } {
+            Ok(phys) => {
+                if phys.is_empty() {
+                    let _ = writeln!(out, "    physical monitors: 0 (no DDC/CI)");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    physical monitors: {} | desc = {}",
+                        phys.len(),
+                        phys.description()
+                    );
+                    let handle = phys.first_handle();
+                    match unsafe { ddc::get_vcp(handle, ddc::BRIGHTNESS_VCP) } {
+                        Ok((cur, max)) => {
+                            let _ = writeln!(
+                                out,
+                                "    VCP 0x10 (brightness): current={} max={}",
+                                cur, max
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "    VCP 0x10 failed: {}", e);
+                            match unsafe { ddc::get_brightness_dxva2(*h) } {
+                                Ok((min, cur, max)) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    dxva2 GetMonitorBrightness fallback: min={} current={} max={}",
+                                        min, cur, max
+                                    );
+                                }
+                                Err(e2) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    dxva2 GetMonitorBrightness fallback failed: {}",
+                                        e2
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "    GetPhysicalMonitorsFromHMONITOR failed: {}", e);
+            }
+        }
+    }
+
+    // === 3. WMI: встроенные панели ===
+    let wmi = unsafe { wmi::enumerate_wmi_brightness() }.unwrap_or_default();
+    let _ = writeln!(out,);
+    let _ = writeln!(out, "[WMI] {} built-in panel(s)", wmi.len());
+    for w in &wmi {
+        let _ = writeln!(out, "  {} = {}%", w.instance_name, w.current_brightness);
+    }
+
+    // === 4. Итоговый список бэкенда (аппаратные + [SW]-оверлеи) ===
+    let monitors = list_monitors_with_overlay(HashMap::new()).unwrap_or_default();
+    let _ = writeln!(out,);
+    let _ = writeln!(out, "[Backend list] {} monitor(s)", monitors.len());
+    for m in &monitors {
+        let _ = writeln!(
+            out,
+            "  {:<44} {:<16} {:>4}%  {}",
+            m.id.0,
+            format!("{:?}", m.backend_kind).to_lowercase(),
+            m.current_brightness,
+            m.name
+        );
+    }
+
+    out
+}
+
+===== crates/monitor-core/src/windows/overlay.rs =====
+//! Программное затемнение: borderless layered-window поверх каждого дисплея.
+//!
+//! Все оверлейные `HWND` создаются и изменяются на **одном выделенном OS-потоке**
+//! с Win32 message loop (общем с hidden message-window для `WM_DISPLAYCHANGE` /
+//! `WM_ENDSESSION` / `WM_POWERBROADCAST`). Команды на установку alpha / скрытие /
+//! пересчёт координат передаются в этот поток через канал + `PostMessageW` для
+//! мгновенного пробуждения `GetMessageW`.
+//!
+//! Стили оверлея: `WS_POPUP` (без рамок) + чёрная кисть `BLACK_BRUSH` в
+//! `WNDCLASSEXW`; ex-стили `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+//! WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`. Alpha задаётся через
+//! `SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)` с жёстким
+//! клампом `alpha <= 217` (85%).
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use windows::core::BSTR;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, BLACK_BRUSH, HBRUSH,
+    MONITORINFOEXW, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA,
+    MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_PAINT, WM_POWERBROADCAST,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::models::MonitorId;
+
+/// Имя окна класса оверлеев.
+const CLASS_NAME: &str = "LumaRustOverlay";
+/// Имя окна-заголовка (не видно, нужен только для message loop).
+const HIDDEN_NAME: &str = "LumaRustHidden";
+/// Кастомное сообщение для пробуждения message loop выделенного потока.
+const WM_APP_CMD: u32 = WM_APP + 1;
+/// Жёсткий кламп alpha оверлея: 217 ≈ 85% (больше — экран уходит в полную черноту).
+const MAX_ALPHA: u8 = 217;
+/// Id глобального hotkey аварийного сброса (Ctrl+Alt+Shift+0).
+const HOTKEY_ID: i32 = 1;
+/// Виртуальный код клавиши `0` (основная клавиатура).
+const RESET_VK: u32 = 0x30;
+
+/// Команды из async-части (daemon) в выделенный Win32-поток.
+pub enum OverlayCmd {
+    /// Установить яркость: alpha = (100 - brightness) * 217 / 100; при 100% — скрыть.
+    SetBrightness { id: MonitorId, brightness: u8 },
+    /// Установить alpha напрямую (0..=217).
+    SetAlpha { id: MonitorId, alpha: u8 },
+    /// Показать оверлей (SW_SHOW).
+    Show { id: MonitorId },
+    /// Скрыть оверлей (SW_HIDE).
+    Hide { id: MonitorId },
+    /// Пересчитать rect всех оверлеев под текущую конфигурацию дисплеев.
+    Recompute,
+    /// Завершить поток (WM_QUIT).
+    Shutdown,
+    /// Аварийный сброс: скрыть все оверлеи и обнулить alpha.
+    ResetAll,
+}
+
+/// HWND-обёртка с unsafe Send/Sync: нужна, чтобы `Runtime` (со статическим Mutex)
+/// был Send. Все вызовы Win32 идут на одном выделенном потоке, поэтому гонки нет.
+pub(crate) struct SyncHwnd(HWND);
+// SAFETY: HWND используется только на выделенном Win32-потоке; кросс-поток только через канал.
+unsafe impl Send for SyncHwnd {}
+// SAFETY: см. Send — состояние читается/пишется под Mutex на одном потоке.
+unsafe impl Sync for SyncHwnd {}
+
+/// Оверлейное окно одного монитора.
+struct OverlayWin {
+    hwnd: SyncHwnd,
+    rect: RECT,
+}
+
+/// Состояние выделенного потока (доступно из wndproc через глобальный static).
+struct Runtime {
+    overlays: HashMap<MonitorId, OverlayWin>,
+    cmd_rx: mpsc::Receiver<OverlayCmd>,
+    /// HINSTANCE модуля как isize (сырое значение): HINSTANCE не Send, а Runtime
+    /// лежит в статическом Mutex. Кастуется обратно в HINSTANCE в ensure_overlay.
+    hinstance: isize,
+}
+
+// Один выделенный поток на процесс => глобальное состояние допустимо.
+static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
+
+/// Менеджер оверлеев: асинхронная ручка поверх выделенного Win32-потока.
+pub struct OverlayManager {
+    cmd_tx: mpsc::Sender<OverlayCmd>,
+    hidden: SyncHwnd,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OverlayManager {
+    /// Запустить выделенный поток, создать скрытое message-window и оверлеи
+    /// для всех мониторов (изначально скрыты, alpha 0).
+    pub fn new() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        // HWND не Send, поэтому передаём его как isize (сырое значение).
+        let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: весь Win32-код оверлеев изолирован здесь, на выделенном потоке.
+            unsafe {
+                run_overlay_thread(cmd_rx, hwnd_tx);
+            }
+        });
+        // Поток отправляет hidden_hwnd как isize после инициализации. Если поток завис
+        // или упал — не блокируем вызывающий поток навсегда: таймаут 3с, оверлеи отключаются.
+        let hidden_raw = hwnd_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap_or(0);
+        let hidden = SyncHwnd(HWND(hidden_raw as *mut std::ffi::c_void));
+        if hidden_raw == 0 {
+            tracing::warn!("overlay thread did not initialise within 3s; overlays disabled");
+        }
+        Self {
+            cmd_tx,
+            hidden,
+            thread: Some(thread),
+        }
+    }
+
+    /// Отправить команду в выделенный поток и разбудить его message loop.
+    fn send(&self, cmd: OverlayCmd) {
+        let _ = self.cmd_tx.send(cmd);
+        // SAFETY: PostMessageW потокобезопасен; пробуждение GetMessageW выделенного потока.
+        unsafe {
+            let _ = PostMessageW(Some(self.hidden.0), WM_APP_CMD, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn set_brightness(&self, id: &MonitorId, brightness: u8) {
+        self.send(OverlayCmd::SetBrightness {
+            id: id.clone(),
+            brightness,
+        });
+    }
+
+    pub fn set_alpha(&self, id: &MonitorId, alpha: u8) {
+        self.send(OverlayCmd::SetAlpha {
+            id: id.clone(),
+            alpha: alpha.min(MAX_ALPHA),
+        });
+    }
+
+    pub fn show(&self, id: &MonitorId) {
+        self.send(OverlayCmd::Show { id: id.clone() });
+    }
+
+    pub fn hide(&self, id: &MonitorId) {
+        self.send(OverlayCmd::Hide { id: id.clone() });
+    }
+
+    pub fn recompute(&self) {
+        self.send(OverlayCmd::Recompute);
+    }
+
+    /// Аварийный сброс: скрыть все оверлеи и обнулить alpha.
+    pub fn reset_all(&self) {
+        self.send(OverlayCmd::ResetAll);
+    }
+
+    pub fn shutdown(&self) {
+        self.send(OverlayCmd::Shutdown);
+    }
+}
+
+impl Default for OverlayManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for OverlayManager {
+    fn drop(&mut self) {
+        // Корректно завершаем выделенный поток: WM_QUIT + join (окна уничтожаются в cleanup).
+        self.shutdown();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Alpha оверлея для данной яркости: чем ниже яркость — тем плотнее чёрный оверлей.
+/// brightness 100% -> alpha 0 (скрыт), 0% -> alpha 217 (кламп 85%).
+fn alpha_for_brightness(brightness: u8) -> u8 {
+    let dim = 100u32.saturating_sub(u32::from(brightness));
+    (dim * 217 / 100).min(217) as u8
+}
+
+/// Id оверлея монитора по GDI-имени устройства (`\\.\DISPLAY1`).
+fn overlay_id(device: &str) -> MonitorId {
+    MonitorId::new(format!("overlay|{device}"))
+}
+
+fn runtime() -> MutexGuard<'static, Runtime> {
+    RUNTIME
+        .get()
+        .expect("overlay runtime initialised")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Кратковременно заблокировать RUNTIME и выполнить `f`. Lock освобождается до
+/// любых реентерабельных Win32-вызовов: `CreateWindowExW`/`ShowWindow`/`SetWindowPos`
+/// синхронно шлют сообщения в `overlay_wndproc`, который снова берёт этот же мьютекс
+/// (не-реентерабельный) — удержание lock через них вечно блокирует поток.
+unsafe fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
+    let mut guard = runtime();
+    f(&mut guard)
+}
+
+/// HWND оверлея по id: краткая блокировка, HWND копируется, lock освобождается.
+unsafe fn overlay_hwnd(id: &MonitorId) -> Option<HWND> {
+    with_runtime(|rt| rt.overlays.get(id).map(|w| w.hwnd.0))
+}
+
+/// Ленивое создание HWND оверлея для монитора `id` (`overlay|\\.\DISPLAYn`).
+/// Если оверлей уже есть — вернуть его HWND; иначе найти HMONITOR по szDevice,
+/// создать окно (видимое, alpha 0), вставить в карту и вернуть. None — монитор не найден.
+/// Экономит RAM: HWND создаётся только для реально затемняемых мониторов.
+unsafe fn ensure_overlay(id: &MonitorId) -> Option<HWND> {
+    if let Some(hwnd) = overlay_hwnd(id) {
+        return Some(hwnd);
+    }
+    let device = id.0.strip_prefix("overlay|")?;
+    let hinstance_raw = with_runtime(|rt| rt.hinstance);
+    // SAFETY: hinstance — хендл модуля exe, сохранённый при инициализации потока.
+    let hinstance = windows::Win32::Foundation::HINSTANCE(hinstance_raw as *mut std::ffi::c_void);
+    let handles = super::display::enumerate_monitor_handles();
+    for hmonitor in handles {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: GetMonitorInfoW заполняет MONITORINFOEXW (monitorInfo + szDevice).
+        if GetMonitorInfoW(hmonitor, std::ptr::addr_of_mut!(mi.monitorInfo).cast()).0 == 0 {
+            continue;
+        }
+        let dev = super::wide_to_string(&mi.szDevice);
+        if dev != device {
+            continue;
+        }
+        let r = mi.monitorInfo.rcMonitor;
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            &BSTR::from(CLASS_NAME),
+            &BSTR::from(CLASS_NAME),
+            WS_POPUP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        );
+        let Ok(hwnd) = hwnd else { continue };
+        // Исключить оверлей из захвата экрана; при unsupported — warn и продолжаем.
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            tracing::warn!(%e, %device, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unsupported");
+        }
+        // Создать видимым с alpha 0 (невидим); вызывающий выставит нужную alpha.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        with_runtime(|rt| {
+            rt.overlays.insert(
+                id.clone(),
+                OverlayWin {
+                    hwnd: SyncHwnd(hwnd),
+                    rect: r,
+                },
+            );
+        });
+        return Some(hwnd);
+    }
+    tracing::warn!(%device, "ensure_overlay: монитор не найден");
+    None
+}
+
+/// Главный цикл выделенного потока: регистрация класса, скрытое message-window,
+/// оверлеи для всех мониторов, message loop, очистка.
+unsafe fn run_overlay_thread(cmd_rx: mpsc::Receiver<OverlayCmd>, hwnd_tx: mpsc::Sender<isize>) {
+    let class_name = BSTR::from(CLASS_NAME);
+    let hidden_name = BSTR::from(HIDDEN_NAME);
+
+    // SAFETY: GetModuleHandleW(None) возвращает хендл модуля exe; практически не падает.
+    let hinstance = GetModuleHandleW(None)
+        .map(|h| windows::Win32::Foundation::HINSTANCE(h.0))
+        .unwrap_or_default();
+
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(overlay_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: Default::default(),
+        hCursor: Default::default(),
+        // Чёрная кисть фонит окно оверлея (чистый чёрный RGB(0,0,0)).
+        hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+        lpszMenuName: windows::core::PCWSTR::null(),
+        lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
+        hIconSm: Default::default(),
+    };
+    RegisterClassExW(&class);
+
+    // Скрытое message-window: принимает WM_DISPLAYCHANGE / WM_ENDSESSION /
+    // WM_POWERBROADCAST и WM_APP_CMD (пробуждение для обработки команд).
+    let hidden = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        &class_name,
+        &hidden_name,
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        Some(hinstance),
+        None,
+    )
+    .unwrap_or_default();
+    let _ = ShowWindow(hidden, SW_HIDE);
+
+    // Глобальный hotkey аварийного сброса: Ctrl+Alt+Shift+0. Привязан к hidden-окну
+    // этого же потока, поэтому WM_HOTKEY придёт в его message loop.
+    let _ = RegisterHotKey(
+        Some(hidden),
+        HOTKEY_ID,
+        MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+        RESET_VK,
+    );
+
+    let _ = RUNTIME.set(Mutex::new(Runtime {
+        overlays: HashMap::new(),
+        cmd_rx,
+        hinstance: hinstance.0 as isize,
+    }));
+
+    let _ = hwnd_tx.send(hidden.0 as isize);
+
+    // Message loop выделенного потока.
+    let mut msg = MSG::default();
+    loop {
+        let ret = GetMessageW(&mut msg, None, 0, 0);
+        // ret.0: 1 = сообщение, 0 = WM_QUIT, -1 = ошибка.
+        if ret.0 <= 0 {
+            break;
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    // Очистка: уничтожить все оверлеи и скрытое окно.
+    let rt = runtime();
+    for win in rt.overlays.values() {
+        let _ = DestroyWindow(win.hwnd.0);
+    }
+    let _ = DestroyWindow(hidden);
+}
+
+///WndProc общих окон (скрытое message-window + оверлеи).
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // RUNTIME-lock НЕ удерживается через Win32-вызовы: CreateWindowExW/ShowWindow/
+    // SetWindowPos синхронно реентерятся в этот wndproc (WM_CREATE/WM_SHOWWINDOW/
+    // WM_WINDOWPOSCHANGING), и повторный lock того же мьютекса навсегда бы заблокировал
+    // поток. Каждый хелпер берёт lock только на время мутации состояния.
+    match msg {
+        WM_APP_CMD => drain_commands(),
+        WM_DISPLAYCHANGE | WM_POWERBROADCAST => recompute_all(),
+        WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => reset_overlays(),
+        WM_ENDSESSION => {
+            // Сессия завершается: корректно выходим из message loop.
+            PostQuitMessage(0);
+        }
+        // Не стирать фоном (иначе белая вспышка до WM_PAINT).
+        WM_ERASEBKGND => return LRESULT(1),
+        // Заливка чёрной кистью: оверлей — чистый чёрный RGB(0,0,0) под alpha-композитом.
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(1);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Слить накопленные команды (краткий lock на drain) и обработать их без удержания
+/// lock через реентерабельные Win32-вызовы.
+unsafe fn drain_commands() {
+    let cmds: Vec<OverlayCmd> = with_runtime(|rt| {
+        let mut v = Vec::new();
+        while let Ok(cmd) = rt.cmd_rx.try_recv() {
+            v.push(cmd);
+        }
+        v
+    });
+    for cmd in cmds {
+        apply_command(cmd);
+    }
+}
+
+unsafe fn apply_command(cmd: OverlayCmd) {
+    match cmd {
+        OverlayCmd::SetBrightness { id, brightness } => {
+            // Жёсткий кламп: alpha никогда не уходит в 255 (полная чернота) — максимум 217.
+            let alpha = alpha_for_brightness(brightness).min(MAX_ALPHA);
+            if alpha > 0 {
+                // Ленивое создание HWND: оверлей появляется только при реальном затемнении.
+                if let Some(hwnd) = ensure_overlay(&id) {
+                    tracing::info!(
+                        monitor = %id,
+                        brightness,
+                        alpha,
+                        "overlay alpha step (lazy create)"
+                    );
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+            } else if let Some(hwnd) = overlay_hwnd(&id) {
+                // alpha 0: скрыть оверлей (окно остаётся в карте, но невидимо).
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        OverlayCmd::SetAlpha { id, alpha } => {
+            let alpha = alpha.min(MAX_ALPHA);
+            if alpha > 0 {
+                if let Some(hwnd) = ensure_overlay(&id) {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+            } else if let Some(hwnd) = overlay_hwnd(&id) {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        OverlayCmd::Show { id } => {
+            if let Some(hwnd) = ensure_overlay(&id) {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        OverlayCmd::Hide { id } => {
+            if let Some(hwnd) = overlay_hwnd(&id) {
+                // Скрыть = обнулить alpha + SW_HIDE.
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        OverlayCmd::Recompute => recompute_all(),
+        OverlayCmd::Shutdown => PostQuitMessage(0),
+        OverlayCmd::ResetAll => reset_overlays(),
+    }
+}
+
+/// Скрыть все оверлеи и обнулить alpha (аварийный сброс: hotkey / ResetAll).
+unsafe fn reset_overlays() {
+    let hwnds: Vec<HWND> = with_runtime(|rt| rt.overlays.values().map(|w| w.hwnd.0).collect());
+    for hwnd in hwnds {
+        // Аварийный сброс: alpha 0 + SW_HIDE (окно остаётся в карте, но невидимо).
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Пересчитать rect всех оверлеев под текущую конфигурация дисплеев (WM_DISPLAYCHANGE).
+/// SetWindowPos реентерится в wndproc (WM_WINDOWPOSCHANGING), поэтому lock не удерживаем.
+unsafe fn recompute_all() {
+    let handles = super::display::enumerate_monitor_handles();
+    for hmonitor in handles {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmonitor, std::ptr::addr_of_mut!(mi.monitorInfo).cast()).0 == 0 {
+            continue;
+        }
+        let device = super::wide_to_string(&mi.szDevice);
+        let id = overlay_id(&device);
+        let r = mi.monitorInfo.rcMonitor;
+        let hwnd = with_runtime(|rt| {
+            rt.overlays.get_mut(&id).map(|win| {
+                win.rect = r;
+                win.hwnd.0
+            })
+        });
+        if let Some(hwnd) = hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+===== crates/ui/Cargo.toml =====
+[package]
+name = "lumarust-ui"
+version = "0.15.0"
+edition = "2021"
+description = "LumaRust Slint flyout UI (Fluent-стиль, Windows 11)"
+
+[[bin]]
+name = "lumarust"
+path = "src/main.rs"
+
+[dependencies]
+lumarust-daemon = { path = "../daemon" }
+monitor-core = { path = "../monitor-core" }
+anyhow.workspace = true
+clap.workspace = true
+slint = { version = "1", default-features = false, features = [
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "std",
+] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_Devices_Display",
+    "Win32_System_LibraryLoader",
+] }
+
+[build-dependencies]
+slint-build = "1"
+
+[dev-dependencies]
+image = { version = "0.24", default-features = false, features = ["png"] }
+===== crates/ui/src/main.rs =====
+//! LumaRust — единая точка входа.
+//!
+//! Без аргументов: трей + демон (IPC-сервер, воркер, hotkey'и) + скрытый Flyout;
+//! клик по иконке трея переключает Flyout. С аргументами (подкоманды list/get/set/...
+//! или флаги --list/--set/--offset/--vcp/--reset-software/--ping): консольный режим
+//! через IPC, Slint UI не запускается.
+//!
+//! Бэкенд: на Windows — настоящий (DDC/CI + WMI + overlay/gamma), иначе MockBackend;
+//! `--mock` принудительно MockBackend даже на Windows (превью без железа).
+
+// GUI-subsystem: при запуске двойным кликом не открывать консольное окно
+// (трей-приложение). На не-Windows таргетах атрибут игнорируется.
+#![windows_subsystem = "windows"]
+
+#[cfg(target_os = "windows")]
+mod win_native;
+
+slint::include_modules!();
+
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+use lumarust_daemon::config::{self, Config};
+use lumarust_daemon::ipc::{self, ChangeNotifier};
+use lumarust_daemon::protocol::{Request, Response};
+use monitor_core::models::{BackendKind, ConnectionType, MonitorId, MonitorInfo};
+use monitor_core::subzero::sub_zero_mapping;
+use monitor_core::worker::{BrightnessWorker, WorkerConfig};
+use monitor_core::MonitorBackend;
+
+#[derive(Parser)]
+#[command(
+    name = "lumarust",
+    version,
+    about = "LumaRust — monitor brightness control"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+
+    /// List monitors with current brightness.
+    #[arg(long)]
+    list: bool,
+    /// Read monitor brightness: --get <id>.
+    #[arg(long, value_name = "ID")]
+    get: Option<String>,
+    /// Set brightness: --set <id> --value <0..100>.
+    #[arg(long, value_name = "ID")]
+    set: Option<String>,
+    /// Value for --set/--panel (0..=100).
+    #[arg(long, value_name = "0..100")]
+    value: Option<u8>,
+    /// Set built-in panel (WMI) brightness: --panel <0..100>.
+    #[arg(long, value_name = "0..100")]
+    panel: Option<u8>,
+    /// Relative adjustment: --offset <id> --delta <-10|+10>.
+    #[arg(long, value_name = "ID")]
+    offset: Option<String>,
+    /// Delta for --offset (signed).
+    #[arg(long, allow_hyphen_values = true, value_name = "DELTA")]
+    delta: Option<i16>,
+    /// VCP operation: --vcp <id> --code <code> [--value <0..255>].
+    #[arg(long, value_name = "ID")]
+    vcp: Option<String>,
+    /// VCP code (decimal or hex) for --vcp.
+    #[arg(long, value_name = "CODE")]
+    code: Option<String>,
+    /// Emergency reset of software dimming.
+    #[arg(long)]
+    reset_software: bool,
+    /// Check daemon liveness.
+    #[arg(long)]
+    ping: bool,
+    /// Write a full monitor-detection diagnostic report to
+    /// %LOCALAPPDATA%\LumaRust\diagnose.txt (DisplayConfig, DDC/CI, WMI, backend list).
+    #[arg(long)]
+    diagnose: bool,
+    /// MockBackend: preview without real hardware.
+    #[arg(long, global = true)]
+    mock: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List monitors with current brightness.
+    List,
+    /// Read monitor brightness.
+    Get { id: String },
+    /// Set brightness (0..=100).
+    Set { id: String, value: u8 },
+    /// Relative brightness adjustment (e.g. `-10` or `+10`).
+    Offset {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        delta: i16,
+    },
+    /// Read arbitrary VCP code (decimal or hex).
+    VcpGet { id: String, code: String },
+    /// Set arbitrary VCP code.
+    VcpSet { id: String, code: String, value: u8 },
+    /// Set built-in panel brightness (WMI).
+    Panel { value: u8 },
+    /// Emergency reset of software dimming.
+    ResetSoftware,
+    /// Check daemon liveness.
+    Ping,
+}
+
+/// Разобрать VCP-код: `0x10`/`0X10` (hex) либо decimal (`16`).
+fn parse_vcp(s: &str) -> anyhow::Result<u8> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Ok(u8::from_str_radix(hex, 16)?)
+    } else {
+        Ok(s.parse::<u8>()?)
+    }
+}
+
+fn request_from_cli(cli: &Cli) -> anyhow::Result<Option<Request>> {
+    if let Some(cmd) = &cli.cmd {
+        return Ok(Some(match cmd {
+            Cmd::List => Request::List,
+            Cmd::Get { id } => Request::Get { id: id.clone() },
+            Cmd::Set { id, value } => Request::Set {
+                id: id.clone(),
+                value: *value,
+            },
+            Cmd::Offset { id, delta } => Request::Offset {
+                id: id.clone(),
+                delta: *delta,
+            },
+            Cmd::VcpGet { id, code } => Request::VcpGet {
+                id: id.clone(),
+                code: parse_vcp(code)?,
+            },
+            Cmd::VcpSet { id, code, value } => Request::VcpSet {
+                id: id.clone(),
+                code: parse_vcp(code)?,
+                value: *value,
+            },
+            Cmd::Panel { value } => Request::Panel { value: *value },
+            Cmd::ResetSoftware => Request::ResetSoftware,
+            Cmd::Ping => Request::Ping,
+        }));
+    }
+
+    let mut req = None;
+    if cli.list {
+        req = Some(Request::List);
+    }
+    if let Some(id) = &cli.get {
+        req = Some(Request::Get { id: id.clone() });
+    }
+    if let Some(value) = cli.panel {
+        req = Some(Request::Panel { value });
+    }
+    if let Some(id) = &cli.set {
+        let value = cli
+            .value
+            .ok_or_else(|| anyhow::anyhow!("--set requires --value <0..100>"))?;
+        req = Some(Request::Set {
+            id: id.clone(),
+            value,
+        });
+    }
+    if let Some(id) = &cli.offset {
+        let delta = cli
+            .delta
+            .ok_or_else(|| anyhow::anyhow!("--offset requires --delta <-10|+10>"))?;
+        req = Some(Request::Offset {
+            id: id.clone(),
+            delta,
+        });
+    }
+    if let Some(id) = &cli.vcp {
+        let code = cli
+            .code
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--vcp requires --code <code>"))?;
+        let code = parse_vcp(&code)?;
+        req = Some(match cli.value {
+            Some(value) => Request::VcpSet {
+                id: id.clone(),
+                code,
+                value,
+            },
+            None => Request::VcpGet {
+                id: id.clone(),
+                code,
+            },
+        });
+    }
+    if cli.reset_software {
+        req = Some(Request::ResetSoftware);
+    }
+    if cli.ping {
+        req = Some(Request::Ping);
+    }
+    Ok(req)
+}
+
+/// Консольный режим: один запрос к работающему демону и печать ответа.
+/// Если демон не запущен (пайп/сокет недоступен) — на Windows прямой опрос
+/// WindowsBackend без демона, иначе понятная ошибка с именем недоступного пайпа.
+fn run_cli(req: Request) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    match rt.block_on(ipc::request(&req)) {
+        Ok(resp) => print_cli_response(req, resp),
+        Err(e) => {
+            #[cfg(target_os = "windows")]
+            {
+                tracing::warn!(
+                    error = %e,
+                    "daemon unreachable; querying backend directly (no daemon running)"
+                );
+                run_cli_direct(req)
+            }
+            #[cfg(not(target_os = "windows"))]
+            Err(e.context("IPC unavailable (is lumarust-daemon running?)"))
+        }
+    }
+}
+
+/// Печать ответа демона в консоль.
+fn print_cli_response(req: Request, resp: Response) -> anyhow::Result<()> {
+    match (req, resp) {
+        (Request::Ping, Response::Pong) => println!("pong"),
+        (Request::List, Response::Monitors { monitors }) => {
+            if monitors.is_empty() {
+                println!("no monitors");
+                return Ok(());
+            }
+            println!("{:<44} {:<16} {:>5}", "ID", "BACKEND", "BRIGHT");
+            for m in &monitors {
+                println!(
+                    "{:<44} {:<16} {:>4}%",
+                    m.id.0,
+                    format!("{:?}", m.backend_kind).to_lowercase(),
+                    m.current_brightness
+                );
+            }
+        }
+        (Request::Get { .. }, Response::Brightness { value }) => println!("{value}"),
+        (Request::VcpGet { .. }, Response::Vcp { code, value }) => {
+            println!("VCP {code:#04x} = {value}")
+        }
+        (
+            Request::Set { .. }
+            | Request::Offset { .. }
+            | Request::VcpSet { .. }
+            | Request::Panel { .. }
+            | Request::ResetSoftware,
+            Response::Ok,
+        ) => println!("ok"),
+        (_, Response::Err { message }) => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("unexpected response from daemon"),
+    }
+    Ok(())
+}
+
+/// Прямой опрос WindowsBackend без демона (CLI-фолбэк, когда пайп недоступен).
+#[cfg(target_os = "windows")]
+fn run_cli_direct(req: Request) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let backend = Arc::new(monitor_core::WindowsBackend::new());
+    rt.block_on(async {
+        match req {
+            Request::Ping => println!("pong (direct, no daemon)"),
+            Request::List => {
+                let monitors = backend.list_monitors().await?;
+                if monitors.is_empty() {
+                    println!("no monitors");
+                    return Ok::<(), anyhow::Error>(());
+                }
+                println!("{:<44} {:<16} {:>5}", "ID", "BACKEND", "BRIGHT");
+                for m in &monitors {
+                    println!(
+                        "{:<44} {:<16} {:>4}%",
+                        m.id.0,
+                        format!("{:?}", m.backend_kind).to_lowercase(),
+                        m.current_brightness
+                    );
+                }
+            }
+            Request::Get { id } => {
+                let value = backend.get_brightness(&MonitorId::new(id)).await?;
+                println!("{value}");
+            }
+            Request::Set { id, value } => {
+                backend.set_brightness(&MonitorId::new(id), value).await?;
+                println!("ok");
+            }
+            Request::Offset { id, delta } => {
+                let mid = MonitorId::new(id);
+                let cur = backend.get_brightness(&mid).await?;
+                let next = (i16::from(cur) + delta).clamp(0, 100) as u8;
+                backend.set_brightness(&mid, next).await?;
+                println!("ok");
+            }
+            Request::VcpGet { id, code } => {
+                let value = backend.get_vcp(&MonitorId::new(id), code).await?;
+                println!("VCP {code:#04x} = {value}");
+            }
+            Request::VcpSet { id, code, value } => {
+                backend.set_vcp(&MonitorId::new(id), code, value).await?;
+                println!("ok");
+            }
+            Request::Panel { value } => {
+                // Встроенная панель — первый WMI-монитор (как в daemon IPC).
+                let monitors = backend.list_monitors().await?;
+                match monitors
+                    .iter()
+                    .find(|m| m.connection == ConnectionType::Wmi)
+                {
+                    Some(m) => {
+                        backend.set_brightness(&m.id, value).await?;
+                        println!("ok");
+                    }
+                    None => println!("no internal (WMI) panel found"),
+                }
+            }
+            Request::ResetSoftware => {
+                backend.reset_software();
+                println!("ok");
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+}
+
+/// Присоединить консоль родителя (PowerShell/cmd), чтобы println!/eprintln! GUI-режима
+/// (windows_subsystem) печатались в терминал, а не в никуда.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_WRITE, FILE_TYPE_CHAR,
+        FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_REMOTE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: AttachConsole/CreateFileW/SetStdHandle/GetFileType — стандартные console-вызовы.
+    unsafe {
+        // Если stdio уже валиден (перенаправление в файл/пайп, например
+        // `lumarust.exe --list > out.txt` или запуск через ssh) — не трогаем его:
+        // AttachConsole+CONOUT$ затёр бы перенаправление, и вывод ушёл бы
+        // в screen buffer консоли, став невидимым для получателя.
+        let out_handle = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default();
+        let file_type = GetFileType(out_handle);
+        if file_type == FILE_TYPE_DISK
+            || file_type == FILE_TYPE_PIPE
+            || file_type == FILE_TYPE_CHAR
+            || file_type == FILE_TYPE_REMOTE
+        {
+            return;
+        }
+        // BOOL; false если у родителя нет консоли (запуск двойным кликом) — не ошибка.
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        // Переоткрыть stdout/stderr против присоединённой консоли: GUI-subsystem
+        // стартует с detached stdio, иначе вывод не попадёт в терминал.
+        let out = CreateFileW(
+            windows::core::w!("CONOUT$"),
+            GENERIC_WRITE.0,
+            FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        );
+        if let Ok(out) = out {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, out);
+        }
+    }
+}
+
+/// `Rc<VecModel>` с asserted Send/Sync: мутация модели происходит только на
+/// UI-потоке (Slint-колбэки и `invoke_from_event_loop`), кросс-поток — лишь
+/// через notify-канал, поэтому гонок за внутренним RefCell нет.
+#[derive(Clone)]
+struct UiModel(Rc<VecModel<MonitorItem>>);
+// SAFETY: VecModel трогается только на UI-потоке.
+unsafe impl Send for UiModel {}
+// SAFETY: см. Send — состояние читается/пишется под UI-потоком.
+unsafe impl Sync for UiModel {}
+
+fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &Config) {
+    items.clear();
+    for m in monitors {
+        let mc = cfg.monitors.get(&m.id.0);
+        let name = mc
+            .and_then(|c| c.name.as_ref())
+            .cloned()
+            .unwrap_or_else(|| m.name.clone());
+        let hidden = mc.map(|c| c.hidden).unwrap_or(false);
+        // Пер-мониторный override; по умолчанию Sub-Zero включён для внутренних WMI-панелей (как в мокапе).
+        let sub_zero = mc
+            .and_then(|c| c.sub_zero)
+            .unwrap_or(matches!(m.connection, ConnectionType::Wmi));
+        let brightness = mc
+            .and_then(|c| c.brightness)
+            .map(f32::from)
+            .unwrap_or(f32::from(m.current_brightness));
+        let is_software = matches!(
+            m.backend_kind,
+            BackendKind::SoftwareOverlay | BackendKind::Gamma
+        );
+        // Gamma LUT vs Overlay — для ComboBox "Затемнение" на вкладке Monitors.
+        let gamma_ramp = mc.map(|c| c.gamma_ramp).unwrap_or(false);
+        // Бейдж типа подключения для вкладки Monitors (DDC / WMI / SDR / SW).
+        let type_badge = match m.connection {
+            ConnectionType::DdcCi => "DDC",
+            ConnectionType::Wmi => "WMI",
+            ConnectionType::SdrWhiteLevel => "SDR",
+            ConnectionType::Overlay => "SW",
+        };
+        items.push(MonitorItem {
+            name: name.into(),
+            brightness,
+            brightness_text: format!("{}%", brightness as i32).into(),
+            is_software,
+            type_badge: type_badge.into(),
+            sub_zero,
+            gamma_ramp,
+            hidden,
+            id: m.id.0.clone().into(),
+        });
+    }
+}
+
+/// Обёртка для разделения Slint-окон (Flyout/Settings не Sync из-за Cell внутри)
+/// между потоками. Реальный доступ к окнам — только из event loop; Arc/Mutex
+/// здесь лишь разделяют хендл, поэтому unsafe Send+Sync sound.
+struct SendSync<T>(T);
+unsafe impl<T> Send for SendSync<T> {}
+unsafe impl<T> Sync for SendSync<T> {}
+impl<T> std::ops::Deref for SendSync<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// System/Dark → тёмная палитра (0), Light → светлая (1). System на Windows = dark.
+fn theme_from_pref(pref: &str) -> i32 {
+    if pref == "Light" {
+        1
+    } else {
+        0
+    }
+}
+
+fn save_cfg(cfg: &Arc<Mutex<Config>>) {
+    let guard = cfg.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = config::save(&guard) {
+        tracing::warn!(error = %e, "config save failed");
+    }
+}
+
+fn cfg_lock(cfg: &Arc<Mutex<Config>>) -> std::sync::MutexGuard<'_, Config> {
+    cfg.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(target_os = "windows")]
+type ConcreteBackend = monitor_core::WindowsBackend;
+#[cfg(not(target_os = "windows"))]
+type ConcreteBackend = monitor_core::mock::MockBackend;
+
+fn select_backend(
+    cfg: &Arc<Mutex<Config>>,
+    mock: bool,
+) -> (Arc<dyn MonitorBackend>, Option<Arc<ConcreteBackend>>) {
+    #[cfg(target_os = "windows")]
+    {
+        if mock {
+            tracing::info!("--mock: using MockBackend");
+            return (Arc::new(monitor_core::mock::MockBackend::new()), None);
+        }
+        tracing::info!("using WindowsBackend (DDC/CI + WMI + SDR white level + software dimming)");
+        let cfg_guard = cfg_lock(cfg);
+        let mut gamma_devices = std::collections::HashSet::new();
+        for (id, mc) in &cfg_guard.monitors {
+            if mc.gamma_ramp {
+                gamma_devices.insert(id.clone());
+                if let Some((_, device)) = id.split_once('|') {
+                    gamma_devices.insert(device.to_owned());
+                }
+            }
+        }
+        let backend_arc: Arc<monitor_core::WindowsBackend> =
+            Arc::new(monitor_core::WindowsBackend::new());
+        backend_arc.set_gamma_devices(gamma_devices);
+        backend_arc.set_sub_zero(cfg_guard.sub_zero);
+        drop(cfg_guard);
+        (backend_arc.clone(), Some(backend_arc))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (cfg, mock);
+        tracing::info!("using MockBackend (non-Windows host)");
+        (Arc::new(monitor_core::mock::MockBackend::new()), None)
+    }
+}
+fn run_gui(cli: &Cli) -> anyhow::Result<()> {
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "config load failed, using defaults");
+            Config::default()
+        }
+    };
+    let cfg = Arc::new(Mutex::new(cfg));
+    tracing::info!("config loaded");
+
+    let (backend, concrete_backend) = select_backend(&cfg, cli.mock);
+    #[cfg(not(target_os = "windows"))]
+    let _ = &concrete_backend;
+    let worker = Arc::new(BrightnessWorker::new(
+        backend.clone(),
+        WorkerConfig::default(),
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // GUI-процесс: один worker + минимум blocking-потоков — экономия RAM (стеки
+        // потоков). Блокирующие вызовы (DDC/CI, WMI) всё равно уходят в spawn_blocking.
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .build()?;
+    let handle = rt.handle().clone();
+
+    // IPC-сервер: CLI-клиенты и внешние инструменты говорят с этим процессом.
+    let notifier = Arc::new(ChangeNotifier::new());
+    {
+        let backend = backend.clone();
+        let notifier = notifier.clone();
+        rt.spawn(async move {
+            if let Err(e) = ipc::run_server(backend, notifier).await {
+                tracing::warn!(error = %e, "ipc server stopped");
+            }
+        });
+    }
+
+    let flyout = Flyout::new()?;
+    tracing::info!("slint flyout window created");
+
+    let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Единая модель для обоих окон. Держим Rc<VecModel> и мутируем on-place:
+    // set_row_data при drag яркости (обновляется только строка, for-loop и
+    // захват указателя не рвутся), set_vec — при полном перестроении (rescan).
+    let shared_model = Arc::new(UiModel(Rc::new(VecModel::from(Vec::new()))));
+
+    let items_for_refresh = items.clone();
+    let shared_for_refresh = shared_model.clone();
+    let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let items_clone = items_for_refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        shared_for_refresh.0.set_vec(items_clone);
+    });
+
+    // Привязать модель к flyout один раз; Settings привяжет свою модель в фабрике.
+    flyout.set_monitor_model(ModelRc::from(shared_model.0.clone()));
+
+    // Изменения из CLI/hotkey/трея → обновление UI внутри event loop Slint.
+    let refresh_for_notify = refresh.clone();
+    notifier.set(Arc::new(move || {
+        let f = refresh_for_notify.clone();
+        let _ = slint::invoke_from_event_loop(move || f());
+    }));
+
+    // Первичная загрузка мониторов.
+    let monitors = rt.block_on(worker.list_monitors())?;
+    tracing::info!(count = monitors.len(), "initial monitor scan at UI startup");
+    for m in &monitors {
+        tracing::info!(
+            name = %m.name,
+            backend = ?m.backend_kind,
+            brightness = m.current_brightness,
+            "initial scan monitor"
+        );
+    }
+    rebuild_items(
+        &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+        &monitors,
+        &cfg_lock(&cfg),
+    );
+
+    {
+        let c = cfg_lock(&cfg);
+        let theme = theme_from_pref(&c.theme);
+        flyout.set_theme(theme);
+        flyout.set_linked(c.link_default);
+        flyout.set_night_active(c.sub_zero);
+        // Лунка в футере + Reset: активны, если хоть один монитор уже в Sub-Zero (< 0%),
+        // т.е. есть программное затемнение, которое можно сбросить.
+        let any_night = items
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|it| it.brightness < 0.0);
+        flyout.set_any_night(any_night);
+        flyout.set_reset_enabled(any_night);
+    }
+    refresh();
+
+    // --- Ленивое окно Settings ---
+    // Создаётся при первом открытии (шестерёнка / пункт меню трея), уничтожается при
+    // закрытии — не держит Slint-буфер и HWND в трее (экономия resident set).
+    #[cfg(target_os = "windows")]
+    let hotkeys_ctrl: Arc<Mutex<Option<monitor_core::windows::hotkeys::HotkeyController>>> =
+        Arc::new(Mutex::new(None));
+    #[cfg(target_os = "windows")]
+    let hotkeys_ctrl_cb = hotkeys_ctrl.clone();
+
+    let settings_slot: Arc<SendSync<Mutex<Option<Settings>>>> =
+        Arc::new(SendSync(Mutex::new(None)));
+    // Flyout в слоте: Weak<Flyout> не Sync, а фабрика должна быть Send+Sync (её
+    // дёргает трей-поток). SendSync обходит требование Sync для Slint-окон.
+    let flyout_weak_cell: Arc<SendSync<Mutex<Option<slint::Weak<Flyout>>>>> =
+        Arc::new(SendSync(Mutex::new(Some(flyout.as_weak()))));
+
+    // Фабрика Settings: создаёт окно, привязывает модель + конфигурацию + все колбэки.
+    // Вызывается лениво из event loop (on_open_settings / пункт меню трея).
+    let make_settings: Arc<dyn Fn() -> Settings + Send + Sync> = {
+        let items = items.clone();
+        let cfg = cfg.clone();
+        let shared_model = shared_model.clone();
+        let refresh = refresh.clone();
+        let flyout_weak_cell = flyout_weak_cell.clone();
+        let settings_slot = settings_slot.clone();
+        #[cfg(target_os = "windows")]
+        let concrete_backend = concrete_backend.clone();
+        #[cfg(target_os = "windows")]
+        let hotkeys_ctrl_cb = hotkeys_ctrl_cb.clone();
+        Arc::new(move || {
+            let s = Settings::new().expect("Settings::new failed");
+            s.set_monitor_model(ModelRc::from(shared_model.0.clone()));
+            {
+                let c = cfg_lock(&cfg);
+                let theme = theme_from_pref(&c.theme);
+                s.set_theme(theme);
+                s.set_autostart(c.autostart);
+                s.set_link_default(c.link_default);
+                s.set_theme_pref(c.theme.clone().into());
+                s.set_hotkey_increase(c.hotkeys.increase.clone().into());
+                s.set_hotkey_decrease(c.hotkeys.decrease.clone().into());
+                s.set_hotkey_reset(c.hotkeys.reset.clone().into());
+            }
+            // Win11 backdrop для Settings (применяется сразу после создания HWND).
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
+                let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                s.set_mica(mica);
+            }
+            // --- Тема (System/Dark/Light): палитра + config + DWM dark mode ---
+            s.on_theme_pref_changed({
+                let cfg = cfg.clone();
+                let flyout_weak_cell = flyout_weak_cell.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let pref = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_theme_pref().to_string())
+                        .unwrap_or_else(|| "System".to_string());
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).theme = pref.clone();
+                    save_cfg(&cfg);
+                    let theme = theme_from_pref(&pref);
+                    if let Some(f) = flyout_weak_cell
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .and_then(|w| w.upgrade())
+                    {
+                        f.set_theme(theme);
+                    }
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        s.set_theme(theme);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let dark = theme == 0;
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                            win_native::set_dark_mode(hwnd, dark);
+                        }
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                            win_native::set_dark_mode(hwnd, dark);
+                        }
+                    }
+                }
+            });
+
+            // --- Autostart: config + HKCU\...\Run ---
+            s.on_autostart_changed({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let autostart = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_autostart())
+                        .unwrap_or(false);
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).autostart = autostart;
+                    save_cfg(&cfg);
+                    #[cfg(target_os = "windows")]
+                    if let Err(e) = win_native::set_autostart(autostart) {
+                        tracing::warn!(error = %e, "autostart registry write failed");
+                    }
+                    tracing::info!("autostart: {autostart}");
+                }
+            });
+
+            // --- Link displays by default ---
+            s.on_link_default_changed({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let link = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_link_default())
+                        .unwrap_or(false);
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).link_default = link;
+                    save_cfg(&cfg);
+                    tracing::info!("link displays by default: {link}");
+                }
+            });
+
+            // --- Вкладка Monitors: hide / sub-zero / software mode / имя ---
+            s.on_monitor_hidden_toggled({
+                let items = items.clone();
+                let refresh = refresh.clone();
+                let cfg = cfg.clone();
+                move |id, hidden| {
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .hidden = hidden;
+                    save_cfg(&cfg);
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.hidden = hidden;
+                        }
+                    }
+                    refresh();
+                    tracing::info!("monitor {id} hidden: {hidden}");
+                }
+            });
+
+            s.on_monitor_subzero_toggled({
+                let items = items.clone();
+                let refresh = refresh.clone();
+                let cfg = cfg.clone();
+                move |id, sub| {
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .sub_zero = Some(sub);
+                    save_cfg(&cfg);
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.sub_zero = sub;
+                        }
+                    }
+                    refresh();
+                    tracing::info!("monitor {id} sub-zero: {sub}");
+                }
+            });
+
+            s.on_monitor_mode_changed({
+                let cfg = cfg.clone();
+                let items = items.clone();
+                let refresh = refresh.clone();
+                #[cfg(target_os = "windows")]
+                let concrete_backend = concrete_backend.clone();
+                move |id, mode| {
+                    let gamma = mode == "Gamma LUT";
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .gamma_ramp = gamma;
+                    save_cfg(&cfg);
+                    // Обновляем модель, иначе ComboBox current-index отскокнет назад
+                    // (биндинг current-index: item.gamma-ramp ? 1 : 0).
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.gamma_ramp = gamma;
+                        }
+                    }
+                    refresh();
+                    #[cfg(target_os = "windows")]
+                    if let Some(wb) = concrete_backend.as_ref() {
+                        wb.set_gamma_device(&id, gamma);
+                    }
+                    tracing::info!("software mode for {id}: {mode}");
+                }
+            });
+
+            s.on_monitor_name_changed({
+                let items = items.clone();
+                let refresh = refresh.clone();
+                let cfg = cfg.clone();
+                move |id, name| {
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .name = Some(name.to_string());
+                    save_cfg(&cfg);
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.name = name.clone().into();
+                        }
+                    }
+                    refresh();
+                    tracing::info!("monitor {id} renamed: {name}");
+                }
+            });
+
+            // --- Hotkey'и: живая перерегистрация через HotkeyController ---
+            s.on_hotkey_captured({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                #[cfg(target_os = "windows")]
+                let hotkeys_ctrl_cb = hotkeys_ctrl_cb.clone();
+                move |slot, raw, mods| {
+                    let raw_str = raw.to_string();
+                    let mods_str = mods.to_string();
+                    // Escape (или пустой символ) — отмена перехвата.
+                    if raw_str == "\u{1b}" || raw_str.is_empty() {
+                        return;
+                    }
+                    // Стрелки приходят как X11-коды F700..F703.
+                    let key_name: String = match raw_str.as_str() {
+                        "\u{F700}" => "Up".to_string(),
+                        "\u{F701}" => "Down".to_string(),
+                        "\u{F702}" => "Left".to_string(),
+                        "\u{F703}" => "Right".to_string(),
+                        other => other.to_uppercase(),
+                    };
+                    let combo_str = format!("{mods_str}{key_name}");
+                    {
+                        let mut c = cfg.lock().unwrap_or_else(|p| p.into_inner());
+                        match slot.as_str() {
+                            "increase" => c.hotkeys.increase = combo_str.clone(),
+                            "decrease" => c.hotkeys.decrease = combo_str.clone(),
+                            "reset" => c.hotkeys.reset = combo_str.clone(),
+                            _ => {}
+                        }
+                    }
+                    save_cfg(&cfg);
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        match slot.as_str() {
+                            "increase" => s.set_hotkey_increase(combo_str.clone().into()),
+                            "decrease" => s.set_hotkey_decrease(combo_str.clone().into()),
+                            "reset" => s.set_hotkey_reset(combo_str.clone().into()),
+                            _ => {}
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let (inc, dec, rst) = {
+                            let c = cfg.lock().unwrap_or_else(|p| p.into_inner());
+                            (
+                                c.hotkeys.increase.clone(),
+                                c.hotkeys.decrease.clone(),
+                                c.hotkeys.reset.clone(),
+                            )
+                        };
+                        if let Some(ctrl) = hotkeys_ctrl_cb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                        {
+                            ctrl.reconfigure(&inc, &dec, &rst);
+                        }
+                    }
+                    tracing::info!("hotkey {slot} -> {combo_str}");
+                }
+            });
+
+            // --- Закрытие Settings: скрыть + уничтожить окно (освободить память) ---
+            s.on_close_settings({
+                let settings_slot = settings_slot.clone();
+                move || {
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        let _ = s.hide();
+                    }
+                    // Отложенное уничтожение: не дропать окно внутри его же колбэка.
+                    let _ = slint::invoke_from_event_loop({
+                        let settings_slot = settings_slot.clone();
+                        move || {
+                            let mut g = settings_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            *g = None;
+                            drop(g);
+                            #[cfg(target_os = "windows")]
+                            win_native::trim_working_set();
+                        }
+                    });
+                }
+            });
+
+            // Закрытие окна (крестик / Alt+F4): скрыть + отложенное уничтожение.
+            s.window().on_close_requested({
+                let settings_slot = settings_slot.clone();
+                move || {
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        let _ = s.window().hide();
+                    }
+                    let _ = slint::invoke_from_event_loop({
+                        let settings_slot = settings_slot.clone();
+                        move || {
+                            let mut g = settings_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            *g = None;
+                            drop(g);
+                            #[cfg(target_os = "windows")]
+                            win_native::trim_working_set();
+                        }
+                    });
+                    slint::CloseRequestResponse::HideWindow
+                }
+            });
+
+            s
+        })
+    };
+
+    // --- Открытие Settings: ленивое создание + показать ---
+    let settings_slot_open = settings_slot.clone();
+    let make_settings_open = make_settings.clone();
+    flyout.on_open_settings(move || {
+        let mut slot = settings_slot_open.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(make_settings_open());
+        }
+        if let Some(s) = slot.as_ref() {
+            tracing::info!("settings opened (lazy)");
+            let _ = s.show();
+        }
+    });
+
+    // --- Шапка: link / rescan ---
+    let flyout_link = flyout.as_weak();
+    flyout.on_link_toggled(move || {
+        let linked = flyout_link
+            .upgrade()
+            .map(|f| f.get_linked())
+            .unwrap_or(false);
+        tracing::info!("link displays: {linked}");
+    });
+
+    let flyout_rescan = flyout.as_weak();
+    let items_rescan = items.clone();
+    let refresh_rescan = refresh.clone();
+    let worker_rescan = worker.clone();
+    let handle_rescan = handle.clone();
+    let cfg_rescan = cfg.clone();
+    flyout.on_rescan_clicked(move || {
+        if let Some(f) = flyout_rescan.upgrade() {
+            f.set_status_text("Rescanning displays…".into());
+        }
+        let cfg_snap = cfg_rescan.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let worker = worker_rescan.clone();
+        let items = items_rescan.clone();
+        let refresh = refresh_rescan.clone();
+        let fw = flyout_rescan.clone();
+        handle_rescan.spawn(async move {
+            let result = worker.list_monitors().await;
+            let _ = slint::invoke_from_event_loop(move || match result {
+                Ok(monitors) => {
+                    rebuild_items(
+                        &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+                        &monitors,
+                        &cfg_snap,
+                    );
+                    refresh();
+                    if let Some(f) = fw.upgrade() {
+                        f.set_status_text(format!("Found {} displays", monitors.len()).into());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "rescan failed");
+                    if let Some(f) = fw.upgrade() {
+                        f.set_status_text(format!("Rescan failed: {e}").into());
+                    }
+                }
+            });
+        });
+    });
+
+    // --- Футер: Night/Sub-Zero + Reset ---
+    let items_night = items.clone();
+    let refresh_night = refresh.clone();
+    let flyout_night = flyout.as_weak();
+    let cfg_night = cfg.clone();
+    #[cfg(target_os = "windows")]
+    let windows_backend_night = concrete_backend.clone();
+    flyout.on_night_toggled(move || {
+        // Slint уже переключил night-active до вызова колбэка.
+        let night = flyout_night
+            .upgrade()
+            .map(|f| f.get_night_active())
+            .unwrap_or(false);
+        cfg_night.lock().unwrap_or_else(|p| p.into_inner()).sub_zero = night;
+        save_cfg(&cfg_night);
+        #[cfg(target_os = "windows")]
+        if let Some(wb) = windows_backend_night.as_ref() {
+            wb.set_sub_zero(night);
+        }
+        for it in items_night
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
+            if it.sub_zero {
+                it.brightness = if night { -20.0 } else { 0.0 };
+                it.brightness_text = format!("{}%", it.brightness as i32).into();
+            }
+        }
+        refresh_night();
+        // Синхронизируем лунку и Reset после переключения night/sub-zero.
+        let any_night = items_night
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|it| it.brightness < 0.0);
+        if let Some(f) = flyout_night.upgrade() {
+            f.set_any_night(any_night);
+            f.set_reset_enabled(any_night);
+        }
+        tracing::info!("night/sub-zero toggled: {night}");
+    });
+
+    let backend_reset = backend.clone();
+    let notifier_reset = notifier.clone();
+    let flyout_reset = flyout.as_weak();
+    flyout.on_reset_clicked(move || {
+        backend_reset.reset_software();
+        notifier_reset.fire();
+        if let Some(f) = flyout_reset.upgrade() {
+            f.set_status_text("Software dimming reset".into());
+        }
+        tracing::info!("emergency reset via UI");
+    });
+
+    // --- Ползунок/колесо яркости: оптимистичное обновление модели + очередь воркера ---
+    let items_bright = items.clone();
+    let shared_bright = shared_model.clone();
+    let flyout_link_bright = flyout.as_weak();
+    let worker_bright = worker.clone();
+    let handle_bright = handle.clone();
+    flyout.on_brightness_changed(move |id, value| {
+        // Оптимистично обновляем items и строку модели in-place (set_row_data),
+        // НЕ пересоздавая ModelRc — иначе drag обрывается на первом же шаге.
+        let (idx, sub_zero, is_software, any_night) = {
+            let mut guard = items_bright.lock().unwrap_or_else(|p| p.into_inner());
+            let idx = guard.iter().position(|it| it.id.as_str() == id.as_str());
+            let any_night = guard.iter().any(|it| it.brightness < 0.0);
+            match idx {
+                Some(i) => {
+                    guard[i].brightness = value;
+                    guard[i].brightness_text = format!("{}%", value as i32).into();
+                    (Some(i), guard[i].sub_zero, guard[i].is_software, any_night)
+                }
+                None => (None, false, false, any_night),
+            }
+        };
+        if let Some(i) = idx {
+            let item = items_bright.lock().unwrap_or_else(|p| p.into_inner())[i].clone();
+            let model = shared_bright.0.clone();
+            model.set_row_data(i, item);
+        }
+        // Лунка в футере подсвечивается, когда хотя бы один монитор ушёл в Sub-Zero.
+        // Reset активен при том же условии (есть что сбрасывать).
+        if let Some(f) = flyout_link_bright.upgrade() {
+            f.set_any_night(any_night);
+            f.set_reset_enabled(any_night);
+        }
+
+        let linked = flyout_link_bright
+            .upgrade()
+            .map(|f| f.get_linked())
+            .unwrap_or(false);
+        let ids: Vec<String> = if linked {
+            items_bright
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|it| !it.hidden)
+                .map(|it| it.id.to_string())
+                .collect()
+        } else {
+            vec![id.to_string()]
+        };
+
+        let worker = worker_bright.clone();
+        let handle = handle_bright.clone();
+        handle.spawn(async move {
+            for mid in ids {
+                let mon_id = MonitorId::new(mid.clone());
+                // Единая монотонная кривая Sub-Zero (monitor_core::sub_zero):
+                // hardware фиксируется, оверлей берёт остаток — без скачков.
+                let state = sub_zero_mapping(value, sub_zero, is_software);
+                let ov_id = if is_software {
+                    mon_id.clone()
+                } else {
+                    match mid.split_once('|') {
+                        Some((_, device)) => MonitorId::new(format!("overlay|{device}")),
+                        None => mon_id.clone(),
+                    }
+                };
+                let result: anyhow::Result<()> = async {
+                    // Аппаратный монитор: фиксируем аппаратную яркость (DDC/CI/WMI/SDR),
+                    // оверлей добавляет Sub-Zero-затемнение поверх. Программный [SW]
+                    // монитор: mon_id == ov_id (один и тот же оверлей), hardware всегда 0
+                    // — отдельный вызов set_brightness(mon_id, 0) мгновенно ставит
+                    // alpha 217 (сплошной чёрный) и мигает перед реальным значением на
+                    // каждом шаге drag. Поэтому для [SW] делаем только overlay-вызов.
+                    if !is_software {
+                        worker.set_brightness(&mon_id, state.hardware).await?;
+                    }
+                    worker
+                        .set_brightness(&ov_id, state.overlay_brightness)
+                        .await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    tracing::warn!(error = %e, monitor = %mid, "brightness set failed");
+                }
+            }
+        });
+    });
+
+    // × в шапке flyout: скрыть окно и освободить working set (как при focus loss).
+    let flyout_hide_btn = flyout.as_weak();
+    flyout.on_hide_clicked(move || {
+        if let Some(f) = flyout_hide_btn.upgrade() {
+            tracing::info!("flyout_hide: hidden via header × button");
+            let _ = f.window().hide();
+        }
+        #[cfg(target_os = "windows")]
+        win_native::trim_working_set();
+    });
+
+    // --- Windows: DWM backdrop, toolwindow flyout, autostart, трей + hotkey'и ---
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+            // Win11: скругления углов + Acrylic/transient backdrop (системное размытие
+            // просвечивает через полупрозрачный фон Slint). Если backdrop не
+            // поддерживается (Win10) — mica=false, flyout откатится на сплошной фон Palette.
+            let mica = win_native::apply_flyout_backdrop(hwnd);
+            flyout.set_mica(mica);
+            win_native::make_flyout_toolwindow_topmost(hwnd);
+            let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
+                let flyout_weak = flyout.as_weak();
+                move || {
+                    let fw = flyout_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(f) = fw.upgrade() {
+                            tracing::info!("flyout_hide: hidden via focus loss");
+                            let _ = f.window().hide();
+                        }
+                    });
+                }
+            });
+            win_native::subclass_hide_on_focus_loss(hwnd, on_hide);
+        }
+        if cfg_lock(&cfg).autostart {
+            if let Err(e) = win_native::set_autostart(true) {
+                tracing::warn!(error = %e, "autostart registry write failed");
+            }
+        }
+
+        // Трей + глобальные hotkey'и: отдельные Win32-потоки.
+        let handle_tray = handle.clone();
+        let on_toggle: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let flyout_weak = flyout.as_weak();
+            move || {
+                let fw = flyout_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(f) = fw.upgrade() {
+                        let win = f.window();
+                        if win.is_visible() {
+                            tracing::info!("flyout_hide: toggled hidden");
+                            let _ = win.hide();
+                        } else {
+                            let scale = win.scale_factor();
+                            let psize = win.size(); // PhysicalSize — уже в физических пикселях.
+                            let phys_w = psize.width as i32;
+                            let phys_h = psize.height as i32;
+                            let _ = win.show();
+                            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                                let (x, y) =
+                                    win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
+                                win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
+                            }
+                            tracing::info!(scale, phys_w, phys_h, "flyout_show: toggled shown");
+                        }
+                    }
+                });
+            }
+        });
+        let on_change_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
+        let (inc, dec, rst) = {
+            let c = cfg_lock(&cfg);
+            (
+                c.hotkeys.increase.clone(),
+                c.hotkeys.decrease.clone(),
+                c.hotkeys.reset.clone(),
+            )
+        };
+        let (_hk_join, controller) = monitor_core::windows::hotkeys::spawn(
+            backend.clone(),
+            handle_tray.clone(),
+            &inc,
+            &dec,
+            &rst,
+            on_change_tray.clone(),
+        );
+        *hotkeys_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = Some(controller);
+        let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+            let _ = slint::quit_event_loop();
+        });
+        // Пункт меню Settings: ленивое создание + показать окно настроек.
+        let on_settings: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let settings_slot = settings_slot.clone();
+            let make_settings = make_settings.clone();
+            move || {
+                let slot = settings_slot.clone();
+                let mk = make_settings.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.is_none() {
+                        *g = Some(mk());
+                    }
+                    if let Some(s) = g.as_ref() {
+                        tracing::info!("tray menu: show settings");
+                        let _ = s.window().show();
+                    }
+                });
+            }
+        });
+        // Пункт меню Rescan: пересканировать мониторы + обновить flyout.
+        let on_rescan: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let worker_r = worker.clone();
+            let items_r = items.clone();
+            let refresh_r = refresh.clone();
+            let cfg_r = cfg.clone();
+            let handle_r = handle.clone();
+            let flyout_weak = flyout.as_weak();
+            move || {
+                let worker = worker_r.clone();
+                let items = items_r.clone();
+                let refresh = refresh_r.clone();
+                let cfg_snap = cfg_r.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let fw = flyout_weak.clone();
+                let handle = handle_r.clone();
+                handle.spawn(async move {
+                    let result = worker.list_monitors().await;
+                    let _ = slint::invoke_from_event_loop(move || match result {
+                        Ok(monitors) => {
+                            rebuild_items(
+                                &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+                                &monitors,
+                                &cfg_snap,
+                            );
+                            refresh();
+                            if let Some(f) = fw.upgrade() {
+                                f.set_status_text(
+                                    format!("Found {} displays", monitors.len()).into(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "tray rescan failed");
+                        }
+                    });
+                });
+            }
+        });
+        let _tray_handle = monitor_core::windows::tray::spawn(
+            backend.clone(),
+            handle_tray,
+            on_toggle,
+            on_settings,
+            on_rescan,
+            on_change_tray,
+            on_exit,
+        );
+        tracing::info!("tray created + global hotkeys started");
+    }
+
+    // Panic hook: восстановить gamma LUT, скрыть оверлеи и записать панику в лог.
+    let panic_backend = backend.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_backend.reset_software();
+        write_panic_to_log(info);
+    }));
+
+    // Закрытие окна (крестик/Esc) — скрывать, а не завершать процесс; реальный
+    // выход только через Quit в меню трея.
+    {
+        let fw = flyout.as_weak();
+        flyout.window().on_close_requested(move || {
+            tracing::info!("flyout close requested -> hide");
+            let _ = fw.upgrade().map(|f| f.window().hide());
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    // Первый показ flyout: таймер внутри event loop (100 мс), чтобы winit успел
+    // завершить начальную раскладку и размер окна был реальным (не 0×0).
+    #[cfg(target_os = "windows")]
+    {
+        let flyout_timer = flyout.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            slint::Timer::single_shot(std::time::Duration::from_millis(100), move || {
+                if let Some(f) = flyout_timer.upgrade() {
+                    let win = f.window();
+                    let scale = win.scale_factor();
+                    let psize = win.size(); // PhysicalSize — уже в физических пикселях.
+                    let phys_w = psize.width as i32;
+                    let phys_h = psize.height as i32;
+                    if let Err(e) = win.show() {
+                        tracing::error!(error = %e, "flyout show failed");
+                        return;
+                    }
+                    if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                        let (x, y) = win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
+                        win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
+                    }
+                    tracing::info!(
+                        scale,
+                        phys_w,
+                        phys_h,
+                        "flyout shown near taskbar on startup"
+                    );
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    flyout.show()?;
+
+    tracing::info!("entering event loop");
+    slint::run_event_loop_until_quit()?;
+    tracing::info!("event loop exited: quit requested (tray Quit / quit_event_loop)");
+
+    // Грациф-завершение: остановить задачи воркера.
+    handle.block_on(worker.shutdown());
+    Ok(())
+}
+
+/// Путь к файлу лога: %LOCALAPPDATA%\LumaRust\lumarust.log (иначе — temp).
+fn log_file_path() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("LumaRust")
+            .join("lumarust.log");
+    }
+    std::env::temp_dir().join("lumarust.log")
+}
+
+/// Инициализация логирования: файл %LOCALAPPDATA%\LumaRust\lumarust.log (+ stderr).
+/// Вызывается в самом начале main(), до парсинга аргументов и до всякой инициализации.
+fn init_logging() {
+    let log_path = log_file_path();
+    if let Some(parent) = log_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("failed to create log dir {}: {e}", parent.display());
+        }
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_ansi(false)
+                .init();
+        }
+        Err(e) => {
+            eprintln!(
+                "failed to open log file {}: {e}; logging to stderr only",
+                log_path.display()
+            );
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
+    }
+    tracing::info!(log = %log_path.display(), "logging initialised");
+}
+
+/// Записать панику (payload + backtrace) в файл лога и stderr.
+fn write_panic_to_log(info: &std::panic::PanicHookInfo<'_>) {
+    let payload = info.payload();
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        format!("{payload:?}")
+    };
+    let backtrace = std::backtrace::Backtrace::capture();
+    let text = format!("[panic] {msg}\n{backtrace}\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path())
+    {
+        use std::io::Write;
+        let _ = f.write_all(text.as_bytes());
+    }
+    eprintln!("{text}");
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| write_panic_to_log(info)));
+}
+
+fn main() -> anyhow::Result<()> {
+    init_logging();
+    install_panic_hook();
+
+    tracing::info!("main start");
+    let cli = Cli::parse();
+    tracing::info!("args parsed");
+    if cli.diagnose {
+        // Диагностика: пишем отчёт в %LOCALAPPDATA%\LumaRust\diagnose.txt, GUI не запускаем.
+        tracing::info!("diagnose mode");
+        return run_diagnose();
+    }
+    if let Some(req) = request_from_cli(&cli)? {
+        // Консольный режим: Slint UI не запускаем.
+        tracing::info!("cli mode: dispatching request");
+        return run_cli(req);
+    }
+    run_gui(&cli)
+}
+
+/// `--diagnose`: полный отчёт об обнаружении мониторов в
+/// `%LOCALAPPDATA%\LumaRust\diagnose.txt` + краткая сводка в консоль.
+fn run_diagnose() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+
+    let report = {
+        #[cfg(target_os = "windows")]
+        {
+            monitor_core::diagnose_report()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // На не-Windows реального DDC/CI нет — отчёт строится по MockBackend.
+            let backend = monitor_core::mock::MockBackend::new();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let monitors = rt.block_on(backend.list_monitors()).unwrap_or_default();
+            let mut s = String::from("LumaRust --diagnose (non-Windows, MockBackend)\n");
+            s.push_str(&format!("[Backend list] {} monitor(s)\n", monitors.len()));
+            for m in &monitors {
+                s.push_str(&format!(
+                    "  {:<44} {:<16} {:>4}%  {}\n",
+                    m.id.0,
+                    format!("{:?}", m.backend_kind).to_lowercase(),
+                    m.current_brightness,
+                    m.name
+                ));
+            }
+            s
+        }
+    };
+
+    let dir = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let dir = dir.join("LumaRust");
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = dir.join("diagnose.txt");
+    std::fs::write(&path, &report)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+
+    println!("diagnostic report written to {}", path.display());
+    // Краткая сводка: число строк отчёта.
+    println!("{}", report.lines().count());
+    Ok(())
+}
+
+===== crates/ui/src/win_native.rs =====
+//! Win32-обвязка Slint-окон LumaRust: DWM mica/acrylic + скругления,
+//! toolwindow-стайль flyout'а, позиционирование у таскбара, автоскрытие при
+//! потере фокуса и autostart через `HKCU\...\Run`.
+//!
+//! Весь unsafe-код сосредоточен здесь; функции вызываются из Slint event loop
+//! (тот же поток, что создаёт окна winit), поэтому thread-local subclass-контекст
+//! безопасен.
+
+use std::sync::Arc;
+
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Memory::{
+    SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, EnumWindows, GetCursorPos, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
+
+/// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Имя значения autostart.
+const RUN_VALUE: &str = "LumaRust";
+
+/// Subclass-контекст flyout'а: оригинальный wndproc + колбэк автоскрытия
+/// + момент последнего ПОКАЗА (cooldown против мгновенного скрытия при открытии).
+struct SubclassCtx {
+    orig: isize,
+    on_hide: Arc<dyn Fn() + Send + Sync>,
+    /// Метка времени последнего показа flyout (мс от Unix-epoch). Cooldown 350 мс
+    /// считает от показа: не скрывать flyout сразу после открытия (фокус-перехваты).
+    last_show_ms: std::cell::Cell<u128>,
+}
+
+/// Cooldown автоскрытия по потере фокуса: не скрывать flyout сразу после показа
+/// (иначе показ/скрытие дёргаются при фокус-перехватах).
+const FOCUS_LOSS_COOLDOWN_MS: u128 = 350;
+
+thread_local! {
+    static SUBCLASS: std::cell::RefCell<Option<SubclassCtx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Контекст поиска окна по заголовку (для EnumWindows-callback, который не может
+/// захватывать переменные — fn-указатель).
+struct FindCtx {
+    pid: u32,
+    title: String,
+    found: HWND,
+}
+
+thread_local! {
+    static FIND: std::cell::RefCell<Option<FindCtx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Найти HWND окна Slint по заголовку (окна этого же процесса).
+pub fn find_hwnd_by_title(title: &str) -> Option<HWND> {
+    unsafe {
+        let pid = GetCurrentProcessId();
+        FIND.with(|f| {
+            *f.borrow_mut() = Some(FindCtx {
+                pid,
+                title: title.to_owned(),
+                found: HWND::default(),
+            })
+        });
+        let _ = EnumWindows(Some(enum_window_cb), LPARAM(0));
+        let found = FIND
+            .with(|f| f.borrow().as_ref().map(|c| c.found))
+            .unwrap_or_default();
+        if found.0.is_null() {
+            None
+        } else {
+            Some(found)
+        }
+    }
+}
+
+unsafe extern "system" fn enum_window_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let (pid, title) = FIND.with(|f| {
+        let c = f.borrow();
+        let c = c.as_ref().expect("FIND context set before EnumWindows");
+        (c.pid, c.title.clone())
+    });
+    let mut proc_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut proc_pid));
+    if proc_pid != pid {
+        return BOOL::from(true);
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return BOOL::from(true);
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    if copied > 0 {
+        let text = String::from_utf16_lossy(&buf[..copied as usize]);
+        if text == title {
+            FIND.with(|f| {
+                f.borrow_mut().as_mut().expect("FIND context set").found = hwnd;
+            });
+            return BOOL::from(false);
+        }
+    }
+    BOOL::from(true)
+}
+
+/// Применить DWM-атрибут окна; true при успехе (Win10 может отклонять backdrop).
+fn dwm_set(
+    hwnd: HWND,
+    attr: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
+    value: u32,
+) -> bool {
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            &value as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+/// Flyout: скругления + transient backdrop (Acrylic/Mica поверх других окон).
+/// Возвращает false, если backdrop не поддерживается (Win10) — UI переключится
+/// на сплошной фон из Palette.
+pub fn apply_flyout_backdrop(hwnd: HWND) -> bool {
+    let corner = dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+    let backdrop = dwm_set(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMSBT_TRANSIENTWINDOW.0 as u32,
+    );
+    corner && backdrop
+}
+
+/// Settings: скругления + immersive dark mode + mainwindow backdrop (Mica).
+pub fn apply_settings_backdrop(hwnd: HWND, dark: bool) -> bool {
+    let corner = dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+    let dark_ok = dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+    let backdrop = dwm_set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0 as u32);
+    corner && dark_ok && backdrop
+}
+
+/// Обновить immersive dark mode при смене темы (окно уже создано).
+pub fn set_dark_mode(hwnd: HWND, dark: bool) {
+    let _ = dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+}
+
+/// Flyout: toolwindow (не в Alt+Tab, не в таскбаре) + topmost. Снимаем
+/// `WS_EX_APPWINDOW`, ставим `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`. Если окно уже
+/// показано — SW_HIDE → смена стилей → SetWindowPos(SWP_FRAMECHANGED) → SW_SHOW,
+/// чтобы Windows применила новый стиль без пересоздания окна.
+pub fn make_flyout_toolwindow_topmost(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut style = ex & !(WS_EX_APPWINDOW.0);
+        style |= WS_EX_TOOLWINDOW.0;
+        style |= WS_EX_TOPMOST.0;
+        // Скрыть → сменить стили → применить (FRAMECHANGED) → показать заново.
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        tracing::info!(
+            exstyle = format!("0x{:X}", style),
+            "flyout toolwindow+topmost applied"
+        );
+    }
+}
+
+/// Физическая позиция flyout'а у панели задач (правый нижний угол work area
+/// монитора под курсором, отступ 12px). `phys_w`/`phys_h` — физический размер
+/// окна в пикселях; координаты клампятся в рабочую область. Возвращает `(x, y)`
+/// — верхний левый угол в физических пикселях (для SetWindowPos).
+pub fn flyout_position_near_taskbar(hwnd: HWND, phys_w: i32, phys_h: i32) -> (i32, i32) {
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+        let work = mi.rcWork;
+        let pad = 12;
+        let mut x = work.right - phys_w - pad;
+        let mut y = work.bottom - phys_h - pad;
+        // Кламп в рабочую область (окно не должно уходить за границы монитора).
+        x = x.clamp(work.left, (work.right - phys_w).max(work.left));
+        y = y.clamp(work.top, (work.bottom - phys_h).max(work.top));
+        let dpi = GetDpiForWindow(hwnd);
+        tracing::info!(
+            dpi,
+            scale = dpi as f32 / 96.0,
+            work_area = format!(
+                "{}x{} @({}, {})",
+                work.right - work.left,
+                work.bottom - work.top,
+                work.left,
+                work.top
+            ),
+            x,
+            y,
+            phys_w,
+            phys_h,
+            "flyout position computed"
+        );
+        (x, y)
+    }
+}
+
+/// Показать flyout: позиционировать через SetWindowPos (физические координаты
+/// и размер, без SWP_NOSIZE), поставить в foreground, залогировать показ.
+/// Отметить момент показа в subclass-контексте (cooldown автоскрытия).
+pub fn show_flyout_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        SUBCLASS.with(|s| {
+            if let Some(c) = s.borrow_mut().as_mut() {
+                c.last_show_ms.set(now_ms());
+            }
+        });
+        tracing::info!(x, y, phys_w, phys_h, "flyout_show: positioned + shown");
+    }
+}
+
+/// Освободить physical RAM: вытеснить рабочий набор процесса в file page. Вызывается
+/// после скрытия Flyout и закрытия Settings, чтобы процесс в трее не держал
+/// resident set (оверлеи/Slint-буферы выгружаются из working set).
+pub fn trim_working_set() {
+    unsafe {
+        // SIZE_T = usize; (MAX, MAX) = выгрузить всё, что можно, без жёсткого минимума.
+        // Флаги 0 — классический trim (аналог SetProcessWorkingSetSize(handle, -1, -1)).
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+        tracing::debug!("working set trimmed");
+    }
+}
+
+/// Subclass'нуть wndproc flyout'а: при потере фокуса (клик в другое окно,
+/// Alt+Tab) — вызвать `on_hide` (скрыть, не выходя из приложения).
+pub fn subclass_hide_on_focus_loss(hwnd: HWND, on_hide: Arc<dyn Fn() + Send + Sync>) {
+    unsafe {
+        let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = flyout_wndproc;
+        SUBCLASS.with(|s| {
+            *s.borrow_mut() = Some(SubclassCtx {
+                orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
+                on_hide,
+                last_show_ms: std::cell::Cell::new(0),
+            });
+        });
+    }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+unsafe extern "system" fn flyout_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KILLFOCUS => {
+            SUBCLASS.with(|s| {
+                if let Some(c) = s.borrow().as_ref() {
+                    let now = now_ms();
+                    // Cooldown от момента ПОКАЗА: не скрывать flyout сразу после открытия.
+                    if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
+                        tracing::info!("focus_lost: hiding flyout");
+                        (c.on_hide)();
+                    } else {
+                        tracing::info!("focus_lost: within 350ms cooldown after show, ignoring");
+                    }
+                }
+            });
+        }
+        WM_ACTIVATEAPP => {
+            // wparam == 0 — приложение деактивировано (Alt+Tab и т.п.).
+            if wparam.0 == 0 {
+                SUBCLASS.with(|s| {
+                    if let Some(c) = s.borrow().as_ref() {
+                        let now = now_ms();
+                        if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
+                            tracing::info!("focus_lost (app deactivate): hiding flyout");
+                            (c.on_hide)();
+                        }
+                    }
+                });
+            }
+        }
+        _ => {}
+    }
+    SUBCLASS.with(|s| {
+        if let Some(c) = s.borrow().as_ref() {
+            let orig: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT> =
+                Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(c.orig));
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    })
+}
+
+/// Autostart: запись/удаление значения в `HKCU\...\Run` (путь к текущему exe).
+pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
+    unsafe {
+        let run_key_wide: Vec<u16> = RUN_KEY.encode_utf16().chain(std::iter::once(0)).collect();
+        let run_value_wide: Vec<u16> = RUN_VALUE.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        let err = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(run_key_wide.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if err.0 != 0 {
+            anyhow::bail!("RegCreateKeyExW failed (win32 err {})", err.0);
+        }
+        if enabled {
+            let exe = std::env::current_exe()?;
+            let cmd = format!("\"{}\"", exe.display());
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let err = RegSetValueExW(
+                hkey,
+                PCWSTR(run_value_wide.as_ptr()),
+                None,
+                REG_SZ,
+                Some(&bytes),
+            );
+            if err.0 != 0 {
+                anyhow::bail!("RegSetValueExW failed (win32 err {})", err.0);
+            }
+        } else {
+            let err = RegDeleteValueW(hkey, PCWSTR(run_value_wide.as_ptr()));
+            if err.0 != 0 && err.0 != 2 {
+                // 2 = ERROR_FILE_NOT_FOUND: значения и не было.
+                anyhow::bail!("RegDeleteValueW failed (win32 err {})", err.0);
+            }
+        }
+        let err = RegCloseKey(hkey);
+        if err.0 != 0 {
+            anyhow::bail!("RegCloseKey failed (win32 err {})", err.0);
+        }
+    }
+    Ok(())
+}
+
+===== crates/ui/ui/components/brightness_slider.slint =====
+// Custom Fluent brightness slider, 1:1 with docs/ui-mockup.html:
+//  - 32px hit area, 6px track (radius 3px), 20px round thumb
+//  - thumb ring: 5px idle / 3px hover / 6px pressed (animated, 100ms)
+//  - normal range 0..100%: accent fill left of thumb
+//  - Sub-Zero range -50..100%: night zone left of 0%, 2px gap at 0%,
+//    accent fill between 0% and thumb (value >= 0) or night fill thumb..0% (value < 0)
+//  - scale labels "Sub-Zero" / "0%" / "100%" for Sub-Zero monitors
+
+import { Palette } from "../tokens.slint";
+
+export component BrightnessSlider {
+    in-out property <float> value: 0;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <bool> sub-zero: false;
+    in property <bool> enabled: true;
+    in property <int> theme: 0;
+    callback changed(float);
+
+    palette := Palette { theme: root.theme; }
+
+    property <float> eff-min: sub-zero ? -50 : minimum;
+    property <float> frac: (value - eff-min) / (maximum - eff-min);
+    property <float> zero-frac: (0 - eff-min) / (maximum - eff-min);
+    // thumb center / 0% position, inset by thumb radius (10px) like a native range input
+    property <length> thumb-cx: 10px + frac * (root.width - 20px);
+    property <length> zero-cx: 10px + zero-frac * (root.width - 20px);
+
+    property <bool> handle-pressed: touch-area.pressed;
+    property <bool> handle-has-hover:
+        touch-area.mouse-x >= thumb-cx - 10px && touch-area.mouse-x <= thumb-cx + 10px &&
+        touch-area.mouse-y >= 6px && touch-area.mouse-y <= 26px;
+
+    // Sub-Zero: 48px (дорожка + подписи шкалы не вылезают); обычный: 32px hit area.
+    height: sub-zero ? 48px : 32px;
+    width: 100%;
+
+    forward-focus: focus-scope;
+
+    touch-area := TouchArea {
+        enabled: root.enabled;
+        pointer-event(event) => {
+            if (event.button != PointerEventButton.left) {
+                return;
+            }
+            if (event.kind == PointerEventKind.up) {
+                root.handle-pressed = false;
+                return;
+            }
+            // Down: абсолютный прыжок к позиции клика (как нативный range input).
+            root.set-value(root.pos-to-value(touch-area.mouse-x));
+            focus-scope.focus();
+            root.handle-pressed = true;
+        }
+        moved => {
+            // Drag: только пока кнопка удерживается; абсолютная позиция от курсора.
+            if (!self.enabled || !self.pressed) {
+                return;
+            }
+            root.set-value(root.pos-to-value(touch-area.mouse-x));
+        }
+        // Колесо над ползунком: шаг ±5%, диапазон Sub-Zero aware.
+        scroll-event(event) => {
+            if (!root.enabled || event.delta-y == 0) {
+                return reject;
+            }
+            let step = event.delta-y > 0 ? -5 : 5;
+            root.set-value(root.value + step);
+            return accept;
+        }
+    }
+
+    focus-scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (!root.enabled) {
+                return reject;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.set-value(value + 5);
+                return accept;
+            } else if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.set-value(value - 5);
+                return accept;
+            } else if (event.text == Key.Home) {
+                root.set-value(eff-min);
+                return accept;
+            } else if (event.text == Key.End) {
+                root.set-value(maximum);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    pure function pos-to-value(mx: length) -> float {
+        // Абсолютная позиция → значение, inset по радиусу thumb (10px) как нативный range.
+        let raw = (mx - 10px) / (root.width - 20px);
+        let frac = max(0, min(1, raw));
+        eff-min + frac * (maximum - eff-min);
+    }
+
+    public function set-value(v: float) {
+        if !root.enabled {
+            return;
+        }
+        // Округляем до целого процента: ползунок щёлкает по шагам, без дробных значений.
+        let clamped = round(max(eff-min, min(maximum, v)));
+        if (value == clamped) {
+            return;
+        }
+        root.value = clamped;
+        root.changed(root.value);
+    }
+
+    // --- track (rail base) ---
+    Rectangle {
+        x: 0;
+        y: 13px;
+        width: 100%;
+        height: 6px;
+        border-radius: 3px;
+        background: palette.track;
+    }
+
+    // --- Sub-Zero night zone (left of 0%) ---
+    if root.sub-zero : Rectangle {
+        x: 0;
+        y: 13px;
+        width: root.zero-cx;
+        height: 6px;
+        border-radius: 3px;
+        background: value < 0 ? palette.night : (theme == 0 ? #74639A : #B098D6);
+    }
+
+    // --- accent fill: normal (0..thumb) or Sub-Zero value>=0 (0%..thumb) ---
+    if !root.sub-zero || value >= 0 : Rectangle {
+        x: root.sub-zero ? root.zero-cx + 1px : 0;
+        y: 13px;
+        width: root.sub-zero ? (thumb-cx - zero-cx - 1px) : thumb-cx;
+        height: 6px;
+        border-radius: 3px;
+        background: palette.accent;
+    }
+
+    // --- night solid fill: Sub-Zero value<0 (thumb..0%) ---
+    if root.sub-zero && value < 0 : Rectangle {
+        x: thumb-cx;
+        y: 13px;
+        width: zero-cx - thumb-cx;
+        height: 6px;
+        background: palette.night;
+    }
+
+    // --- 2px visual gap at 0% (Sub-Zero only) ---
+    if root.sub-zero : Rectangle {
+        x: root.zero-cx - 1px;
+        y: 13px;
+        width: 2px;
+        height: 6px;
+        background: palette.surface-window;
+    }
+
+    // --- thumb: 20px accent circle, ring 5/3/6px ---
+    Rectangle {
+        x: thumb-cx - 10px;
+        y: 6px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: palette.accent;
+        border-color: palette.thumb-ring;
+        border-width: handle-pressed ? 6px : (touch-area.has-hover ? 3px : 5px);
+        animate border-width {
+            duration: 100ms;
+            easing: ease-out;
+        }
+        drop-shadow-color: #00000055;
+        drop-shadow-offset-x: 0;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-blur: 4px;
+    }
+
+    // --- scale labels (Sub-Zero only): "Sub-Zero" / "0%" (33.3%) / "100%" ---
+    if root.sub-zero : Rectangle {
+        x: 0;
+        y: 30px;
+        width: 100%;
+        height: 16px;
+        Text {
+            x: 0;
+            y: 0;
+            width: 60px;
+            text: "Sub-Zero";
+            color: palette.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: left;
+        }
+        // 0% строго по позиции zero-cx (inset по радиусу thumb), а не по фикс. 33.3%.
+        Text {
+            x: root.zero-cx - 15px;
+            y: 0;
+            width: 30px;
+            text: "0%";
+            color: palette.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        Text {
+            x: root.width - 40px;
+            y: 0;
+            width: 40px;
+            text: "100%";
+            color: palette.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+}
+===== crates/ui/ui/components/monitor_row.slint =====
+// One monitor row in the flyout list, mirroring docs/ui-mockup.html `.mon` / `.row`:
+//   row: name (text-primary, elide) + optional SW badge + spacer + moon + percent (right)
+//   below: brightness slider (Sub-Zero aware)
+// Шапка — HorizontalLayout (не Box с абсолютным x): процент не уезжает за край.
+
+import { VerticalBox } from "std-widgets.slint";
+import { Palette } from "../tokens.slint";
+import { BrightnessSlider } from "brightness_slider.slint";
+
+export component MonitorRow {
+    in property <string> name;
+    in-out property <float> brightness;
+    in property <string> brightness-text;
+    in property <bool> is-software;
+    in property <bool> sub-zero;
+    in property <int> theme: 0;
+
+    callback brightness-changed(float);
+
+    palette := Palette { theme: root.theme; }
+
+    VerticalBox {
+        spacing: 2px;
+
+        Rectangle {
+            // Фикс. высота шапки: имя не обрезается снизу, процент прибит вправо
+            // stretch-спейсером (не абсолютным x).
+            height: 22px;
+            width: 100%;
+
+            HorizontalLayout {
+                padding: 0;
+                spacing: 8px;
+                width: 100%;
+                height: 100%;
+
+                // Имя: stretch + elide — занимает доступную ширину, длинное обрезается.
+                Text {
+                    text: root.name;
+                    color: palette.text-primary;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                // SW-бейдж (mockup .badge): accent border/text.
+                if root.is-software : Rectangle {
+                    height: 18px;
+                    width: 26px;
+                    border-radius: 4px;
+                    border-color: palette.accent;
+                    border-width: 1px;
+                    Text {
+                        text: "SW";
+                        color: palette.accent;
+                        font-size: 11px;
+                        font-weight: 600;
+                        width: 100%;
+                        height: 100%;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                // Spacer: тянет лунку + процент вправо (mockup .val{margin-left:auto}).
+                Rectangle { horizontal-stretch: 1; }
+
+                // Луна при Sub-Zero (< 0%).
+                if root.brightness < 0 : Rectangle {
+                    width: 14px;
+                    height: 22px;
+                    Path {
+                        y: (parent.height - 14px) / 2;
+                        width: 14px;
+                        height: 14px;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
+                        fill: palette.night;
+                    }
+                }
+
+                // Процент справа.
+                Text {
+                    text: root.brightness-text;
+                    color: root.brightness < 0 ? palette.night : palette.text-primary;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    width: 44px;
+                    horizontal-alignment: right;
+                }
+            }
+
+            // Колесо над областью имени: ±5% за тик, Sub-Zero aware.
+            name-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                scroll-event(event) => {
+                    if (event.delta-y == 0) {
+                        return reject;
+                    }
+                    let lo = root.sub-zero ? -50 : 0;
+                    let step = event.delta-y > 0 ? -5 : 5;
+                    let v = max(lo, min(100, root.brightness + step));
+                    if (v == root.brightness) {
+                        return reject;
+                    }
+                    root.brightness = v;
+                    root.brightness-changed(v);
+                    return accept;
+                }
+            }
+        }
+
+        BrightnessSlider {
+            value: root.brightness;
+            sub-zero: root.sub-zero;
+            theme: root.theme;
+            changed(v) => {
+                root.brightness = v;
+                root.brightness-changed(v);
+            }
+        }
+    }
+}
+===== crates/ui/ui/components/toggle_switch.slint =====
+// Fluent-style toggle switch (.sw in docs/ui-mockup.html): 40×20, radius 10,
+// rail border when off, accent fill + knob-right when on.
+
+import { Palette } from "../tokens.slint";
+
+export component ToggleSwitch {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <int> theme: 0;
+    callback toggled;
+
+    palette := Palette { theme: root.theme; }
+    width: 40px;
+    height: 20px;
+
+    Rectangle {
+        border-radius: 10px;
+        background: root.checked ? palette.accent : palette.surface-card;
+        border-color: root.checked ? palette.accent : palette.track;
+        border-width: 1px;
+
+        Rectangle {
+            x: root.checked ? parent.width - 18px : 2px;
+            y: 2px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: root.checked ? palette.on-accent : palette.text-primary;
+            animate x { duration: 120ms; easing: ease-out; }
+        }
+
+        touch-area := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                root.checked = !root.checked;
+                root.toggled();
+            }
+        }
+    }
+}
+===== crates/ui/ui/settings.slint =====
+// LumaRust UI root — both windows live in this single compilation unit so that
+// slint::include_modules!() exposes Flyout and Settings together.
+// Вёрстка 1:1 с docs/ui-mockup.html: Layout вместо Box, явные padding/spacing.
+
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Palette } from "tokens.slint";
+import { MonitorRow } from "components/monitor_row.slint";
+import { ToggleSwitch } from "components/toggle_switch.slint";
+
+// Элемент списка мониторов (передаётся из Rust через monitor-model).
+export struct MonitorItem {
+    name: string,
+    brightness: float,
+    brightness-text: string,
+    is-software: bool,
+    // Бейдж типа подключения: "DDC" / "WMI" / "SDR" / "SW".
+    type-badge: string,
+    sub-zero: bool,
+    // Gamma LUT vs Overlay — для ComboBox "Dimming mode" на вкладке Monitors.
+    gamma-ramp: bool,
+    hidden: bool,
+    id: string,
+}
+
+// 28×28 icon button in the flyout header (vector Path icon), hover tooltip.
+component HeaderButton {
+    in property <string> commands;
+    in property <bool> filled: false;
+    in property <string> tooltip;
+    in property <int> theme: 0;
+    in-out property <bool> active: false;
+    callback clicked;
+
+    palette := Palette { theme: root.theme; }
+    width: 28px;
+    height: 28px;
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.active ? palette.accent
+                  : (touch-area.has-hover ? palette.hover : transparent);
+        Path {
+            x: (parent.width - 16px) / 2;
+            y: (parent.height - 16px) / 2;
+            width: 16px;
+            height: 16px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.commands;
+            fill: root.filled ? (root.active ? palette.on-accent : palette.text-secondary) : transparent;
+            stroke: root.active ? palette.on-accent : palette.text-secondary;
+            stroke-width: 1.5px;
+        }
+        touch-area := TouchArea {
+            clicked => { root.clicked(); }
+        }
+    }
+
+    // Тултип: right-aligned к кнопке (mockup header [data-tip]{right:0}).
+    if touch-area.has-hover && root.tooltip != "":
+        Rectangle {
+            x: parent.width - 120px;
+            y: 32px;
+            width: 120px;
+            height: 24px;
+            border-radius: 4px;
+            background: palette.surface-card;
+            border-color: palette.stroke;
+            border-width: 1px;
+            Text {
+                width: 100%;
+                height: 100%;
+                text: root.tooltip;
+                color: palette.text-secondary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+}
+
+// Footer pill button (radius 14) with an optional leading moon icon.
+// При any-night — залит night-цветом, текст/лунка surface-window (mockup .pill.sel).
+component PillButton {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> show-moon: false;
+    in property <bool> any-night: false;
+    in property <int> theme: 0;
+    callback clicked;
+
+    palette := Palette { theme: root.theme; }
+    height: 28px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        border-radius: 14px;
+        background: root.any-night
+            ? palette.night
+            : (root.enabled && touch-area.has-hover ? palette.hover : palette.surface-card);
+        border-color: root.any-night ? palette.night : palette.stroke;
+        border-width: 1px;
+        opacity: root.enabled ? 1 : 0.4;
+        HorizontalLayout {
+            spacing: 6px;
+            height: 100%;
+            padding-left: 12px;
+            padding-right: 12px;
+            if root.show-moon:
+                Path {
+                    width: 14px;
+                    height: 14px;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
+                    fill: root.any-night ? palette.surface-window : palette.text-secondary;
+                }
+            Text {
+                text: root.text;
+                color: root.any-night
+                    ? palette.surface-window
+                    : (root.enabled ? palette.text-primary : palette.text-secondary);
+                font-size: 13px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+        touch-area := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// Left-nav entry with a 3px accent indicator when selected.
+component NavButton {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <int> theme: 0;
+    callback clicked;
+
+    palette := Palette { theme: root.theme; }
+    height: 32px;
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.selected ? palette.hover
+                  : (touch-area.has-hover ? palette.hover : transparent);
+
+        if root.selected:
+            Rectangle {
+                x: 0;
+                y: 6px;
+                width: 3px;
+                height: 20px;
+                border-radius: 2px;
+                background: palette.accent;
+            }
+
+        Text {
+            x: 12px;
+            width: parent.width - 12px;
+            height: 100%;
+            text: root.text;
+            font-size: 13px;
+            color: root.selected ? palette.text-primary : palette.text-secondary;
+            vertical-alignment: center;
+        }
+
+        touch-area := TouchArea {
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// One settings card: surface-card bg, stroke border, radius 8, 12px padding.
+component Card {
+    in property <int> theme: 0;
+    palette := Palette { theme: root.theme; }
+    width: 100%;
+
+    Rectangle {
+        border-radius: 8px;
+        background: palette.surface-card;
+        border-color: palette.stroke;
+        border-width: 1px;
+        width: 100%;
+
+        VerticalLayout {
+            width: 100%;
+            padding: 12px;
+            spacing: 8px;
+            @children
+        }
+    }
+}
+
+// === Flyout window (borderless, 360px) ===
+export component Flyout inherits Window {
+    in-out property <int> theme: 0;
+    in property <[MonitorItem]> monitor-model;
+    in-out property <bool> linked: false;
+    in-out property <bool> night-active: false;
+    in property <bool> reset-enabled: false;
+    // Хотя бы один монитор в Sub-Zero (< 0%) — подсвечивает пилюлю в футере.
+    in property <bool> any-night: false;
+    in-out property <string> status-text: "";
+    // DWM backdrop (Mica/Acrylic) — фон остаётся solid, чтобы исключить чёрный
+    // квадрат при сбое прозрачности окна (см. Блок 2).
+    in-out property <bool> mica: true;
+
+    callback link-toggled;
+    callback rescan-clicked;
+    callback open-settings;
+    callback night-toggled;
+    callback reset-clicked;
+    callback hide-clicked;
+    callback brightness-changed(string, float);
+
+    palette := Palette { theme: root.theme; }
+
+    title: "LumaRust";
+    width: 360px;
+    height: 380px;
+    no-frame: true;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        // Solid фон + рамка + скругление 10px (Win11). Без прозрачного mica-фона
+        // — исключает чёрный квадрат при сбое DWM-backdrop.
+        border-radius: 10px;
+        background: palette.surface-flyout;
+        border-color: palette.stroke;
+        border-width: 1px;
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            padding: 8px;
+            spacing: 4px;
+
+        // === Header: title (stretch) + vector icon buttons right ===
+        HorizontalLayout {
+            spacing: 8px;
+            padding-left: 8px;
+            padding-right: 4px;
+            Text {
+                text: "LumaRust";
+                font-size: 16px;
+                font-weight: 600;
+                color: palette.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            HeaderButton {
+                // two interlocking chain links
+                commands: "M2,8 A3.5,2.5 0 1,1 9,8 A3.5,2.5 0 1,1 2,8 M7,8 A3.5,2.5 0 1,1 14,8 A3.5,2.5 0 1,1 7,8";
+                tooltip: "Link all displays";
+                theme: root.theme;
+                active: root.linked;
+                clicked => {
+                    root.linked = !root.linked;
+                    root.link-toggled();
+                }
+            }
+            HeaderButton {
+                // refresh / rescan arrow
+                commands: "M8,3 A5,5 0 1,1 3.5,6 M3.5,2.5 L3.5,6.5 L7.5,6.5";
+                tooltip: "Rescan displays";
+                theme: root.theme;
+                clicked => { root.rescan-clicked(); }
+            }
+            HeaderButton {
+                // gear (circle + rays)
+                commands: "M8,4 A4,4 0 1,1 8,12 A4,4 0 1,1 8,4 M8,1 L8,3 M8,13 L8,15 M1,8 L3,8 M13,8 L15,8 M3.5,3.5 L5,5 M11,11 L12.5,12.5 M12.5,3.5 L11,5 M5,11 L3.5,12.5";
+                tooltip: "Settings";
+                theme: root.theme;
+                clicked => { root.open-settings(); }
+            }
+            HeaderButton {
+                // vector × (hide flyout)
+                commands: "M4,4 L12,12 M12,4 L4,12";
+                tooltip: "Hide";
+                theme: root.theme;
+                clicked => { root.hide-clicked(); }
+            }
+        }
+
+        // === inline status toast ===
+        if root.status-text != "":
+            Rectangle {
+                height: 28px;
+                border-radius: 4px;
+                background: palette.surface-card;
+                border-color: palette.stroke;
+                border-width: 1px;
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: 100%;
+                    text: root.status-text;
+                    color: palette.text-secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+        // === monitor list: скрытые мониторы не рендерятся ===
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: 100%;
+                spacing: 2px;
+                if root.monitor-model.length == 0:
+                    Rectangle {
+                        height: 120px;
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "No displays detected";
+                            color: palette.text-secondary;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                for item in root.monitor-model:
+                    MonitorRow {
+                        width: 100%;
+                        // Скрытые мониторы не рендерятся в flyout (visible=false
+                        // не занимает места в VerticalLayout).
+                        visible: !item.hidden;
+                        name: item.name;
+                        brightness: item.brightness;
+                        brightness-text: item.brightness-text;
+                        is-software: item.is-software;
+                        sub-zero: item.sub-zero;
+                        theme: root.theme;
+                        brightness-changed(v) => {
+                            root.brightness-changed(item.id, v);
+                        }
+                    }
+            }
+        }
+
+        // === footer: border-top + Night/Sub-Zero (left) + Reset (right) ===
+        Rectangle {
+            height: 1px;
+            background: palette.stroke;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 4px;
+            PillButton {
+                text: "Night / Sub-Zero";
+                show-moon: true;
+                any-night: root.any-night;
+                theme: root.theme;
+                clicked => {
+                    root.night-active = !root.night-active;
+                    root.night-toggled();
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            PillButton {
+                text: "Reset";
+                enabled: root.reset-enabled;
+                theme: root.theme;
+                clicked => { root.reset-clicked(); }
+            }
+        }
+        }
+    }
+}
+
+// Карточка hotkey'а с live-перехватом клавиш: клик по "Change" фокусирует
+// скрытый FocusScope, следующие нажатия формируют комбинацию.
+component HotkeyCard {
+    in property <string> label;
+    in property <string> combo;
+    in property <int> theme: 0;
+    // raw — символ клавиши (event.text), mods — префикс модификаторов "Ctrl+Alt+".
+    callback captured(string, string);
+
+    palette := Palette { theme: root.theme; }
+
+    scope := FocusScope {
+        width: 0;
+        height: 0;
+        key-pressed(event) => {
+            let mods = event.modifiers;
+            let modstr = (mods.control ? "Ctrl+" : "")
+                + (mods.alt ? "Alt+" : "")
+                + (mods.shift ? "Shift+" : "")
+                + (mods.meta ? "Win+" : "");
+            root.captured(event.text, modstr);
+            return accept;
+        }
+    }
+
+    Card {
+        theme: root.theme;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.label;
+                    font-size: 14px;
+                    color: palette.text-primary;
+                }
+                Text {
+                    text: root.combo;
+                    font-size: 12px;
+                    color: palette.text-secondary;
+                }
+            }
+            Rectangle {
+                height: 28px;
+                border-radius: 4px;
+                border-color: palette.stroke;
+                border-width: 1px;
+                background: change-touch.has-hover ? palette.hover : transparent;
+                Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: 100%;
+                    text: scope.has-focus ? "Press keys…" : "Change";
+                    font-size: 13px;
+                    color: palette.text-primary;
+                    vertical-alignment: center;
+                }
+                change-touch := TouchArea {
+                    clicked => { scope.focus(); }
+                }
+            }
+        }
+    }
+}
+
+// === Settings window (520×420) ===
+export component Settings inherits Window {
+    in-out property <int> theme: 0;
+    in property <[MonitorItem]> monitor-model;
+    in-out property <bool> autostart: true;
+    in-out property <bool> link-default: false;
+    in-out property <string> theme-pref: "System";
+    in property <string> hotkey-increase: "Ctrl+Alt+Up";
+    in property <string> hotkey-decrease: "Ctrl+Alt+Down";
+    in property <string> hotkey-reset: "Ctrl+Alt+Shift+0";
+    // DWM backdrop (Mica) активен — фон прозрачный.
+    in-out property <bool> mica: true;
+
+    in-out property <int> tab: 0; // 0 = General, 1 = Monitors, 2 = Hotkeys
+
+    callback close-settings;
+    callback theme-pref-changed;
+    callback autostart-changed;
+    callback link-default-changed;
+    callback monitor-hidden-toggled(string, bool);
+    callback monitor-subzero-toggled(string, bool);
+    callback monitor-mode-changed(string, string);
+    callback monitor-name-changed(string, string);
+    callback hotkey-captured(string, string, string);
+
+    palette := Palette { theme: root.theme; }
+
+    title: "LumaRust Settings";
+    min-width: 520px;
+    min-height: 420px;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.mica ? transparent : palette.surface-window;
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0;
+
+            // === Title bar: заголовок + ✕ (close-settings) ===
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 4px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 4px;
+                Text {
+                    text: "LumaRust — Settings";
+                    font-size: 12px;
+                    color: palette.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                HeaderButton {
+                    commands: "M4,4 L12,12 M12,4 L4,12";
+                    tooltip: "Close";
+                    theme: root.theme;
+                    clicked => { root.close-settings(); }
+                }
+            }
+
+            // === Body: nav (136px) + main (stretch) ===
+            HorizontalLayout {
+                width: 100%;
+                vertical-stretch: 1;
+                spacing: 0;
+
+                // left nav
+                VerticalLayout {
+                    width: 136px;
+                    padding: 8px;
+                    spacing: 4px;
+                    NavButton {
+                        text: "General";
+                        selected: root.tab == 0;
+                        theme: root.theme;
+                        clicked => { root.tab = 0; }
+                    }
+                    NavButton {
+                        text: "Monitors";
+                        selected: root.tab == 1;
+                        theme: root.theme;
+                        clicked => { root.tab = 1; }
+                    }
+                    NavButton {
+                        text: "Hotkeys";
+                        selected: root.tab == 2;
+                        theme: root.theme;
+                        clicked => { root.tab = 2; }
+                    }
+                }
+
+                // main content
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        width: parent.visible-width;
+                        alignment: start;
+                        padding-top: 12px;
+                        padding-right: 16px;
+                        padding-bottom: 16px;
+                        padding-left: 8px;
+                        spacing: 8px;
+
+                        Text {
+                            text: root.tab == 0 ? "General" : (root.tab == 1 ? "Monitors" : "Hotkeys");
+                            font-size: 20px;
+                            font-weight: 600;
+                            color: palette.text-primary;
+                        }
+
+                        // --- General tab ---
+                        if root.tab == 0:
+                            VerticalLayout {
+                                spacing: 12px;
+
+                                Card {
+                                    theme: root.theme;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            // Текстовая колонка забирает всё свободное место,
+                                            // чтобы ToggleSwitch не вылезал за край карточки.
+                                            horizontal-stretch: 1;
+                                            vertical-stretch: 1;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "Launch at startup";
+                                                font-size: 14px;
+                                                color: palette.text-primary;
+                                            }
+                                            Text {
+                                                text: "Start LumaRust automatically when you sign in";
+                                                font-size: 12px;
+                                                color: palette.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        ToggleSwitch {
+                                            horizontal-stretch: 0;
+                                            checked <=> root.autostart;
+                                            theme: root.theme;
+                                            toggled => { root.autostart-changed(); }
+                                        }
+                                    }
+                                }
+                                Card {
+                                    theme: root.theme;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            vertical-stretch: 1;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "Link displays by default";
+                                                font-size: 14px;
+                                                color: palette.text-primary;
+                                            }
+                                            Text {
+                                                text: "Apply brightness changes to every display at once";
+                                                font-size: 12px;
+                                                color: palette.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        ToggleSwitch {
+                                            horizontal-stretch: 0;
+                                            checked <=> root.link-default;
+                                            theme: root.theme;
+                                            toggled => { root.link-default-changed(); }
+                                        }
+                                    }
+                                }
+                                Card {
+                                    theme: root.theme;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Theme";
+                                            font-size: 14px;
+                                            color: palette.text-primary;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        ComboBox {
+                                            model: ["System", "Dark", "Light"];
+                                            current-index: root.theme-pref == "System" ? 0
+                                                         : (root.theme-pref == "Dark" ? 1 : 2);
+                                            selected(value) => {
+                                                root.theme-pref = value;
+                                                root.theme-pref-changed();
+                                            }
+                                            width: 140px;
+                                        }
+                                    }
+                                }
+                            }
+
+                        // --- Monitors tab ---
+                        if root.tab == 1:
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                for item in root.monitor-model:
+                                    Card {
+                                        theme: root.theme;
+                                        horizontal-stretch: 1;
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            // Row 1: имя (LineEdit) + бейдж типа подключения
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                LineEdit {
+                                                    text: item.name;
+                                                    // Сохраняем имя по Enter (edited пересоздал бы
+                                                    // строку модели на каждое нажатие клавиши).
+                                                    accepted => {
+                                                        root.monitor-name-changed(item.id, self.text);
+                                                    }
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Rectangle {
+                                                    height: 16px;
+                                                    width: 34px;
+                                                    border-radius: 4px;
+                                                    border-color: item.is-software ? palette.accent : palette.stroke;
+                                                    border-width: 1px;
+                                                    Text {
+                                                        text: item.type-badge;
+                                                        color: item.is-software ? palette.accent : palette.text-secondary;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        vertical-alignment: center;
+                                                        horizontal-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            // Row 2: Hide from flyout
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: "Hide from flyout";
+                                                    font-size: 13px;
+                                                    color: palette.text-secondary;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                ToggleSwitch {
+                                                    checked: item.hidden;
+                                                    theme: root.theme;
+                                                    toggled => {
+                                                        root.monitor-hidden-toggled(item.id, !item.hidden);
+                                                    }
+                                                }
+                                            }
+                                            // Row 3: Sub-Zero dimming
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: "Sub-Zero dimming";
+                                                    font-size: 13px;
+                                                    color: palette.text-secondary;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                ToggleSwitch {
+                                                    checked: item.sub-zero;
+                                                    theme: root.theme;
+                                                    toggled => {
+                                                        root.monitor-subzero-toggled(item.id, !item.sub-zero);
+                                                    }
+                                                }
+                                            }
+                                            // Row 4: Dimming mode (Overlay vs Gamma LUT)
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: "Dimming mode";
+                                                    font-size: 13px;
+                                                    color: palette.text-secondary;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                ComboBox {
+                                                    model: ["Overlay (hidden from capture)", "Gamma LUT"];
+                                                    current-index: item.gamma-ramp ? 1 : 0;
+                                                    selected(value) => {
+                                                        root.monitor-mode-changed(item.id, value);
+                                                    }
+                                                    width: 220px;
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+
+                        // --- Hotkeys tab ---
+                        if root.tab == 2:
+                            VerticalLayout {
+                                spacing: 12px;
+
+                                Text {
+                                    text: "Global hotkeys work while the flyout is hidden. Click Change, then press the desired combination.";
+                                    font-size: 12px;
+                                    color: palette.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                HotkeyCard {
+                                    label: "Increase brightness";
+                                    combo: root.hotkey-increase;
+                                    theme: root.theme;
+                                    captured(raw, mods) => { root.hotkey-captured("increase", raw, mods); }
+                                }
+                                HotkeyCard {
+                                    label: "Decrease brightness";
+                                    combo: root.hotkey-decrease;
+                                    theme: root.theme;
+                                    captured(raw, mods) => { root.hotkey-captured("decrease", raw, mods); }
+                                }
+                                HotkeyCard {
+                                    label: "Emergency reset";
+                                    combo: root.hotkey-reset;
+                                    theme: root.theme;
+                                    captured(raw, mods) => { root.hotkey-captured("reset", raw, mods); }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    }
+}
+===== crates/ui/ui/tokens.slint =====
+// Design tokens ported 1:1 from docs/ui-mockup.html (Fluent / Windows 11).
+// theme: 0 = dark, 1 = light. Colors resolve via ternary so a single Palette
+// component can be reused by every window and child component.
+
+export component Palette {
+    in property <int> theme; // 0 = dark, 1 = light
+
+    in property <color> surface-flyout: theme == 0 ? #28282AE0 : #F3F3F3E0; // mica 88%
+    in property <color> surface-window: theme == 0 ? #202020 : #F3F3F3;
+    in property <color> surface-card: theme == 0 ? #2D2D2F : #FBFBFB;
+    in property <color> stroke: theme == 0 ? #FFFFFF17 : #00000014; // white 9% / black 8%
+    in property <color> hover: theme == 0 ? #FFFFFF12 : #0000000E; // white 7% / black 5.5%
+    in property <color> text-primary: theme == 0 ? #FFFFFF : #1B1B1B;
+    in property <color> text-secondary: theme == 0 ? #C5C5C5 : #5F5F5F;
+    in property <color> accent: theme == 0 ? #60CDFF : #005FB8;
+    in property <color> on-accent: theme == 0 ? #003049 : #FFFFFF;
+    in property <color> night: theme == 0 ? #B99AFF : #7A4FC0;
+    in property <color> track: theme == 0 ? #9A9A9A : #8A8A8A;
+    in property <color> thumb-ring: theme == 0 ? #454545 : #FFFFFF;
+}
