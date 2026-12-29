@@ -30,6 +30,10 @@ pub struct Config {
     /// Запускать LumaRust при входе в Windows (запись в `HKCU\...\Run`).
     #[serde(default)]
     pub autostart: bool,
+    /// Восстанавливать запомненную яркость мониторов при старте (v1.0).
+    /// Если false — при старте берётся текущая (аппаратная) яркость монитора.
+    #[serde(default = "default_restore_on_startup")]
+    pub restore_on_startup: bool,
     /// Пер-мониторные переопределения по id монитора.
     #[serde(default)]
     pub monitors: HashMap<String, MonitorConfig>,
@@ -47,6 +51,7 @@ impl Default for Config {
             language: default_language(),
             link_default: false,
             autostart: false,
+            restore_on_startup: default_restore_on_startup(),
             monitors: HashMap::new(),
             hotkeys: HotkeyConfig::default(),
         }
@@ -59,6 +64,10 @@ fn default_theme() -> String {
 
 fn default_language() -> String {
     "System".to_owned()
+}
+
+fn default_restore_on_startup() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

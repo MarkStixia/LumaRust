@@ -72,6 +72,8 @@ export global L10n {
     // --- Settings: Общие ---
     in-out property <string> launch-startup: ru ? "Запускать при старте" : "Launch at startup";
     in-out property <string> launch-startup-desc: ru ? "Запускать LumaRust автоматически при входе в систему" : "Start LumaRust automatically when you sign in";
+    in-out property <string> restore-brightness: ru ? "Восстанавливать яркость" : "Restore brightness";
+    in-out property <string> restore-brightness-desc: ru ? "Запоминать и восстанавливать яркость мониторов при запуске" : "Remember and restore monitor brightness on startup";
     in-out property <string> link-default: ru ? "Связывать дисплеи по умолчанию" : "Link displays by default";
     in-out property <string> link-default-desc: ru ? "Применять изменения яркости ко всем дисплеям сразу" : "Apply brightness changes to every display at once";
     in-out property <string> theme: ru ? "Тема" : "Theme";
@@ -278,8 +280,11 @@ component NavButton {
 }
 
 // One settings card: surface-card bg, stroke border, radius 8, 12px padding.
+// compact=true — уменьшенный отступ/spacing для карточек мониторов (чтобы
+// все дисплеи помещались без прокрутки).
 component Card {
     in property <int> theme: 0;
+    in property <bool> compact: false;
     palette := Palette {
         theme: root.theme;
         accent: Theme.accent;
@@ -296,8 +301,8 @@ component Card {
 
         VerticalLayout {
             width: 100%;
-            padding: 12px;
-            spacing: 8px;
+            padding: root.compact ? 10px : 12px;
+            spacing: root.compact ? 6px : 8px;
             @children
         }
     }
@@ -531,14 +536,28 @@ component HotkeyCard {
         width: 0;
         height: 0;
         key-pressed(event) => {
+            // Esc — отмена захвата: снимаем фокус, комбинацию не сохраняем.
+            if event.text == "\u{1b}" {
+                cancel-scope.focus();
+                return reject;
+            }
             let mods = event.modifiers;
             let modstr = (mods.control ? "Ctrl+" : "")
                 + (mods.alt ? "Alt+" : "")
                 + (mods.shift ? "Shift+" : "")
                 + (mods.meta ? "Win+" : "");
+            // Требуется минимум один модификатор — голую клавишу не принимаем.
+            if modstr == "" {
+                return reject;
+            }
             root.captured(event.text, modstr);
             return accept;
         }
+    }
+    // Скрытый фокус-скоуп: перевод фокуса сюда = отмена захвата (Esc).
+    cancel-scope := FocusScope {
+        width: 0;
+        height: 0;
     }
 
     Card {
@@ -592,6 +611,7 @@ export component Settings inherits Window {
     in-out property <int> theme: 0;
     in property <[MonitorItem]> monitor-model;
     in-out property <bool> autostart: true;
+    in-out property <bool> restore-on-startup: true;
     in-out property <bool> link-default: false;
     in-out property <string> theme-pref: "System";
     in-out property <string> language-pref: "System";
@@ -607,6 +627,7 @@ export component Settings inherits Window {
     callback theme-pref-changed;
     callback language-changed;
     callback autostart-changed;
+    callback restore-on-startup-changed;
     callback link-default-changed;
     callback monitor-hidden-toggled(string, bool);
     callback monitor-subzero-toggled(string, bool);
@@ -740,6 +761,36 @@ export component Settings inherits Window {
                                             vertical-stretch: 1;
                                             spacing: 2px;
                                             Text {
+                                                text: L10n.restore-brightness;
+                                                font-size: 14px;
+                                                color: palette.text-primary;
+                                            }
+                                            Text {
+                                                text: L10n.restore-brightness-desc;
+                                                font-size: 12px;
+                                                color: palette.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        ToggleSwitch {
+                                            horizontal-stretch: 0;
+                                            checked <=> root.restore-on-startup;
+                                            theme: root.theme;
+                                            accent: Theme.accent;
+                                            on-accent: Theme.on-accent;
+                                            toggled => { root.restore-on-startup-changed(); }
+                                        }
+                                    }
+                                }
+                                Card {
+                                    theme: root.theme;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            vertical-stretch: 1;
+                                            spacing: 2px;
+                                            Text {
                                                 text: L10n.link-default;
                                                 font-size: 14px;
                                                 color: palette.text-primary;
@@ -815,14 +866,15 @@ export component Settings inherits Window {
                         // --- Monitors tab ---
                         if root.tab == 1:
                             VerticalLayout {
-                                spacing: 8px;
+                                spacing: 6px;
 
                                 for item in root.monitor-model:
                                     Card {
                                         theme: root.theme;
+                                        compact: true;
                                         horizontal-stretch: 1;
                                         VerticalLayout {
-                                            spacing: 8px;
+                                            spacing: 6px;
                                             // Row 1: имя (LineEdit) + бейдж типа подключения
                                             HorizontalLayout {
                                                 spacing: 8px;

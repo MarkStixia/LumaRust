@@ -17,6 +17,7 @@ mod win_native;
 
 slint::include_modules!();
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +25,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use lumarust_daemon::config::{self, Config};
+use lumarust_daemon::config::{self, Config, MonitorConfig};
 use lumarust_daemon::ipc::{self, ChangeNotifier};
 use lumarust_daemon::protocol::{Request, Response};
 use monitor_core::models::{BackendKind, ConnectionType, MonitorId, MonitorInfo};
@@ -413,10 +414,13 @@ fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &C
         let sub_zero = mc
             .and_then(|c| c.sub_zero)
             .unwrap_or(matches!(m.connection, ConnectionType::Wmi));
-        let brightness = mc
-            .and_then(|c| c.brightness)
-            .map(f32::from)
-            .unwrap_or(f32::from(m.current_brightness));
+        let brightness = if cfg.restore_on_startup {
+            mc.and_then(|c| c.brightness)
+                .map(f32::from)
+                .unwrap_or(f32::from(m.current_brightness))
+        } else {
+            f32::from(m.current_brightness)
+        };
         let is_software = matches!(
             m.backend_kind,
             BackendKind::SoftwareOverlay | BackendKind::Gamma
@@ -841,6 +845,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 let theme = theme_from_pref(&c.theme);
                 s.set_theme(theme);
                 s.set_autostart(c.autostart);
+                s.set_restore_on_startup(c.restore_on_startup);
                 s.set_link_default(c.link_default);
                 s.set_theme_pref(c.theme.clone().into());
                 s.set_language_pref(c.language.clone().into());
@@ -961,6 +966,25 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         tracing::warn!(error = %e, "autostart registry write failed");
                     }
                     tracing::info!("autostart: {autostart}");
+                }
+            });
+
+            // --- Восстанавливать яркость при старте: config ---
+            s.on_restore_on_startup_changed({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let restore = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_restore_on_startup())
+                        .unwrap_or(true);
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .restore_on_startup = restore;
+                    save_cfg(&cfg);
+                    tracing::info!("restore_on_startup: {restore}");
                 }
             });
 
@@ -1202,9 +1226,9 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     // --- Открытие Settings: ленивое создание + показать ---
     let settings_slot_open = settings_slot.clone();
     let make_settings_open = make_settings.clone();
+    #[cfg(target_os = "windows")]
     let flyout_weak_settings = flyout.as_weak();
     flyout.on_open_settings(move || {
-        let fw = flyout_weak_settings.clone();
         let mut slot = settings_slot_open.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
             *slot = Some(make_settings_open());
@@ -1213,8 +1237,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             tracing::info!("settings opened (lazy)");
             // Блок 4: скрыть flyout при открытии Settings.
             #[cfg(target_os = "windows")]
-            if let Some(f) = fw.upgrade() {
-                let _ = f.window().hide();
+            {
+                let fw = flyout_weak_settings.clone();
+                if let Some(f) = fw.upgrade() {
+                    let _ = f.window().hide();
+                }
             }
             let _ = s.show();
             // Win11: dark mode + backdrop применяются после show(), когда HWND реален
@@ -1448,8 +1475,53 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     let all_bright = all_model.clone();
     let visible_bright = visible_model.clone();
     let flyout_link_bright = flyout.as_weak();
+
+    // Дебаунс-персист яркости (restore_on_startup): при drag яркость пишется в
+    // pending-карту; отдельный поток ждёт 600 мс тишины и один раз коммитит её
+    // в config.toml. (slint::Timer не Clone, поэтому debounce-поток через mpsc.)
+    let pending_bright: Arc<Mutex<HashMap<String, u8>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (bright_tx, bright_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let pb = pending_bright.clone();
+        let cfg_s = cfg.clone();
+        std::thread::spawn(move || {
+            loop {
+                // Ждём первый сигнал изменения яркости.
+                if bright_rx.recv().is_err() {
+                    break;
+                }
+                // Дебаунс: пока приходят сигналы, сбрасываем таймер; 600 мс тишины → коммит.
+                loop {
+                    match bright_rx.recv_timeout(std::time::Duration::from_millis(600)) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let pending: HashMap<String, u8> =
+                    std::mem::take(&mut *pb.lock().unwrap_or_else(|p| p.into_inner()));
+                if pending.is_empty() {
+                    continue;
+                }
+                let count = pending.len();
+                {
+                    let mut c = cfg_s.lock().unwrap_or_else(|p| p.into_inner());
+                    for (id, val) in pending {
+                        c.monitors
+                            .entry(id)
+                            .or_insert_with(MonitorConfig::default)
+                            .brightness = Some(val);
+                    }
+                }
+                save_cfg(&cfg_s);
+                tracing::debug!(count, "brightness persisted to config");
+            }
+        });
+    }
     let worker_bright = worker.clone();
     let handle_bright = handle.clone();
+    let pb_bright = pending_bright.clone();
+    let bright_tx_bright = bright_tx.clone();
     flyout.on_brightness_changed(move |id, value| {
         // Оптимистично обновляем items и строку модели in-place (set_row_data),
         // НЕ пересоздавая ModelRc — иначе drag обрывается на первом же шаге.
@@ -1516,6 +1588,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         } else {
             vec![(id.to_string(), sub_zero, is_software)]
         };
+
+        // Дебаунс-персист: кладём яркость в pending-карту и.signal debounce-потоку.
+        {
+            let mut pb = pb_bright.lock().unwrap_or_else(|p| p.into_inner());
+            for (mid, _, _) in &targets {
+                pb.insert(mid.clone(), value as u8);
+            }
+        }
+        let _ = bright_tx_bright.send(());
 
         let worker = worker_bright.clone();
         let handle = handle_bright.clone();

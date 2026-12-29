@@ -23,8 +23,29 @@ public static class WS {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out LRECT r);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out LRECT r, int size);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hwnd);
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
     // Явный C# null (не PowerShell $null) — иначе FindWindowW("", title) не найдёт окно.
     public static IntPtr FindByTitle(string title) { return FindWindowW(null, title); }
+    // Поиск окна заданного процесса по подстроке в заголовке (локализованные titles).
+    public static IntPtr FindByTitleSub(uint pid, string[] needles) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (p != pid || !IsWindowVisible(h)) return true;
+            int len = GetWindowTextLength(h);
+            if (len <= 0) return true;
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 1);
+            GetWindowText(h, sb, len + 1);
+            string t = sb.ToString();
+            foreach (string n in needles) { if (t.Contains(n)) { found = h; return false; } }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 "@
 
@@ -90,7 +111,8 @@ switch ($target) {
         }
     }
     "settings" {
-        $hwnd = [WS]::FindByTitle("LumaRust Settings")
+        $lp = (Get-Process lumarust -ErrorAction SilentlyContinue | Select-Object -First 1).Id
+        $hwnd = [WS]::FindByTitleSub([uint32]$lp, @("Настройки", "Settings"))
         "settings hwnd=$hwnd vis=" + [WS]::IsWindowVisible($hwnd) | Out-File "$OUT/shot_debug.txt" -Encoding ascii
         if ($hwnd -ne [IntPtr]::Zero) {
             $r = New-Object LRECT
@@ -102,7 +124,8 @@ switch ($target) {
         }
     }
     "menu" {
-        $hwnd = [WS]::FindByTitle("LumaRust Menu")
+        $lp = (Get-Process lumarust -ErrorAction SilentlyContinue | Select-Object -First 1).Id
+        $hwnd = [WS]::FindByTitleSub([uint32]$lp, @("Меню", "Menu"))
         "menu hwnd=$hwnd vis=" + [WS]::IsWindowVisible($hwnd) | Out-File "$OUT/shot_debug.txt" -Encoding ascii
         if ($hwnd -ne [IntPtr]::Zero) {
             $r = New-Object LRECT
