@@ -481,9 +481,11 @@ fn system_theme_mode() -> i32 {
 /// Глобал общий для Flyout и Settings (один инстанс на compilation unit), поэтому
 /// достаточно одного set через любой экземпляр окна. Вызывается на старте и при
 /// смене theme-pref — ползунки/свитчи/индикаторы перекрашиваются без polling.
+/// Выставить системный акцент + режим в конкретный инстанс глобала `Theme`.
+/// Глобал-синглтон в Slint — на каждый window-root свой instанс, поэтому вызываем
+/// для каждого окна (Flyout / Settings / TrayMenu) отдельно при создании.
 #[cfg(target_os = "windows")]
-fn apply_system_theme(flyout: &Flyout) {
-    let mode = win_native::read_system_theme(); // 0 = dark, 1 = light
+fn set_theme_global(theme: Theme, mode: i32) {
     let dark = mode == 0;
     let (r, g, b) = win_native::read_system_accent(dark);
     let (orr, og, ob) = win_native::on_accent_for(r, g, b);
@@ -492,10 +494,15 @@ fn apply_system_theme(flyout: &Flyout) {
             0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32),
         )
     };
-    let theme = flyout.global::<Theme>();
     theme.set_mode(mode);
     theme.set_accent(argb((r, g, b)));
     theme.set_on_accent(argb((orr, og, ob)));
+}
+
+#[cfg(target_os = "windows")]
+fn apply_system_theme(flyout: &Flyout) {
+    let mode = win_native::read_system_theme(); // 0 = dark, 1 = light
+    set_theme_global(flyout.global::<Theme>(), mode);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -507,6 +514,11 @@ fn apply_system_theme(_flyout: &Flyout) {}
 fn system_language_is_russian() -> bool {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
     let lang = unsafe { GetUserDefaultUILanguage() };
+    tracing::info!(
+        lang = format!("0x{:X}", lang),
+        primary = lang & 0x3FF,
+        "GetUserDefaultUILanguage"
+    );
     (lang & 0x3FF) == 0x19
 }
 
@@ -530,6 +542,7 @@ fn language_is_russian(pref: &str) -> bool {
 /// Выставляет язык (ru) в глобал `L10n` (общий для всех окон compilation unit).
 fn apply_language(flyout: &Flyout, pref: &str) {
     let ru = language_is_russian(pref);
+    tracing::info!(pref, ru, "apply_language: L10n.ru set");
     flyout.global::<L10n>().set_ru(ru);
 }
 
@@ -834,6 +847,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 s.set_hotkey_increase(c.hotkeys.increase.clone().into());
                 s.set_hotkey_decrease(c.hotkeys.decrease.clone().into());
                 s.set_hotkey_reset(c.hotkeys.reset.clone().into());
+                // Глобалы L10n/Theme — свой instанс на каждый window-root: выставляем
+                // язык + системный акцент именно для этого окна Settings.
+                s.global::<L10n>().set_ru(language_is_russian(&c.language));
+                #[cfg(target_os = "windows")]
+                set_theme_global(s.global::<Theme>(), theme);
             }
             // Win11 backdrop для Settings (применяется сразу после создания HWND).
             #[cfg(target_os = "windows")]
@@ -874,6 +892,9 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         .as_ref()
                     {
                         s.set_theme(theme);
+                        // Собственный глобал Theme этого окна Settings — перечитать акцент.
+                        #[cfg(target_os = "windows")]
+                        set_theme_global(s.global::<Theme>(), theme);
                     }
                     #[cfg(target_os = "windows")]
                     {
@@ -909,6 +930,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         .and_then(|w| w.upgrade())
                     {
                         apply_language(&f, &pref);
+                    }
+                    // Собственный глобал L10n этого окна Settings — переключить язык
+                    // сразу, без перезакрытия окна.
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        s.global::<L10n>().set_ru(language_is_russian(&pref));
                     }
                 }
             });
@@ -1846,6 +1876,12 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         m.set_flyout_visible(visible);
                         let theme = theme_from_pref(&cfg_lock(&cfg_c).theme);
                         m.set_theme(theme);
+                        // Глобалы L10n/Theme — свой instанс на window-root меню:
+                        // обновляем язык + акцент при каждом показе.
+                        let lang_pref = cfg_lock(&cfg_c).language.clone();
+                        m.global::<L10n>().set_ru(language_is_russian(&lang_pref));
+                        #[cfg(target_os = "windows")]
+                        set_theme_global(m.global::<Theme>(), theme);
                         let _ = win.show();
                         if let Some(hwnd) = win_native::find_menu_hwnd() {
                             let dark = theme == 0;
