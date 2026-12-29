@@ -1259,13 +1259,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 s.set_mica(mica);
                 // Popup: toolwindow (нет кнопки в таскбаре) + центрирование + sun-иконка.
                 win_native::apply_settings_popup_full(hwnd);
-                // Отложенный re-apply: winit асинхронно сбрасывает exstyle/position/icon.
+                // Отложенный многократный re-apply: winit асинхронно сбрасывает
+                // exstyle/position/icon после show() — перебиваем серией попыток.
                 let h2 = hwnd.0 as usize;
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    win_native::apply_settings_popup_full(windows::Win32::Foundation::HWND(
-                        h2 as *mut _,
-                    ));
+                    let h = windows::Win32::Foundation::HWND(h2 as *mut _);
+                    for ms in [100u64, 500, 1200] {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        win_native::apply_settings_popup_full(h);
+                    }
                 });
             }
         }
@@ -1898,10 +1900,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             win_native::apply_settings_popup_full(hwnd);
                             let h2 = hwnd.0 as usize;
                             std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(300));
-                                win_native::apply_settings_popup_full(
-                                    windows::Win32::Foundation::HWND(h2 as *mut _),
-                                );
+                                let h = windows::Win32::Foundation::HWND(h2 as *mut _);
+                                for ms in [100u64, 500, 1200] {
+                                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                                    win_native::apply_settings_popup_full(h);
+                                }
                             });
                         }
                     }
