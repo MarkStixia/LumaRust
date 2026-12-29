@@ -1604,7 +1604,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         // QA: программно эмитировать night-toggled (как клик по пилюле «Ночь»).
         let on_night: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let flyout_weak = flyout.as_weak();
-            Arc::new(move || {
+            move || {
                 let fw = flyout_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(f) = fw.upgrade() {
@@ -1615,14 +1615,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         tracing::info!(night = next, "qa: night-toggled emitted");
                     }
                 });
-            })
+            }
         });
         // QA: диспатч синтетического клика по пилюле «Ночь» — точь-в-точь путь
         // реального клика (dispatch_event -> process_mouse_input -> item_rc.borrow()
         // удерживается через весь колбэк night-toggled -> refresh()).
         let on_night_click: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let flyout_weak = flyout.as_weak();
-            Arc::new(move || {
+            move || {
                 let fw = flyout_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(f) = fw.upgrade() {
@@ -1642,7 +1642,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         tracing::info!(h, "qa: night-click dispatched");
                     }
                 });
-            })
+            }
         });
         let on_change_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
         let (inc, dec, rst) = {
