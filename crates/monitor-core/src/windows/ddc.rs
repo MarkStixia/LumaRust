@@ -181,9 +181,20 @@ pub unsafe fn enumerate() -> windows::core::Result<Vec<DdcCiMonitor>> {
             }
         };
         let description = phys.description();
+        // Матчинг DisplayConfig-записи по szDevice (`\\.\DISPLAY1`): надёжнее
+        // нечёткого сравнения строк description/friendly_name. gdi_device_name
+        // (viewGdiDeviceName) и device_path совпадают с MONITORINFOEXW.szDevice.
         let entry = displays
             .iter()
-            .find(|d| friendly_match(&d.friendly_name, &description));
+            .find(|d| {
+                (!d.gdi_device_name.is_empty() && d.gdi_device_name == sz_device)
+                    || (!d.device_path.is_empty() && d.device_path == sz_device)
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| friendly_match(&d.friendly_name, &description))
+            });
         // id по sz_device (стабильно), иначе по описанию физического монитора.
         let id = if !sz_device.is_empty() {
             format!("ddcci|{}", sz_device)
@@ -208,6 +219,51 @@ pub unsafe fn enumerate() -> windows::core::Result<Vec<DdcCiMonitor>> {
         });
     }
     Ok(out)
+}
+
+/// Установить яркость DDC/CI-монитора по szDevice (`\\.\DISPLAY1`) без полного
+/// `enumerate()`: находим HMONITOR по szDevice, читаем max VCP 0x10 и пишем значение.
+///
+/// Вызывается на каждом шаге drag — полный `enumerate()` с ретраями по всем
+/// HMONITOR здесь слишком дорог (descriptive + VCP-чтение каждого монитора).
+pub unsafe fn set_brightness_by_device(
+    sz_device: &str,
+    value_pct: u8,
+) -> windows::core::Result<()> {
+    let handles = super::display::enumerate_monitor_handles();
+    let hmonitor = handles
+        .into_iter()
+        .find(|h| {
+            super::display::monitor_info_ex(*h)
+                .map(|(name, _)| name == sz_device)
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| win32_error(31))?;
+    let phys = PhysicalMonitors::acquire_with_retry(hmonitor)?;
+    if phys.is_empty() {
+        return Err(win32_error(31));
+    }
+    let handle = phys.first_handle();
+    // Читаем max, чтобы денормализовать 0..=100 в аппаратные единицы; если сырой
+    // VCP 0x10 молчит — берём max из dxva2 GetMonitorBrightness.
+    let max = match get_vcp_with_retry(handle, BRIGHTNESS_VCP) {
+        Ok((_cur, max)) => max,
+        Err(_) => get_brightness_dxva2(hmonitor).map(|(_min, _cur, max)| max)?,
+    };
+    let max = max.max(1);
+    let hw = (u32::from(value_pct) * max) / 100;
+    match set_vcp(handle, BRIGHTNESS_VCP, hw) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Фолбэк: dxva2 high-level SetMonitorBrightness (работает без сырого VCP).
+            tracing::warn!(
+                device = %sz_device,
+                error = %e,
+                "SetVCPFeature(0x10) failed; trying dxva2 SetMonitorBrightness"
+            );
+            set_brightness_dxva2(handle, hw)
+        }
+    }
 }
 
 /// `get_vcp` с ретраями: три попытки с паузой ~50 мс (DDC/CI often транзиентен).

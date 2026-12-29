@@ -215,10 +215,12 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
         }
 
         let max = mon.max.max(1);
-        let name = if !mon.description.is_empty() {
-            mon.description.clone()
-        } else if !mon.friendly_name.is_empty() {
+        // Приоритет friendly-name (DisplayConfig/EDID-модель) над физическим
+        // описанием: "Dell U2720Q" полезнее "Generic PnP Monitor".
+        let name = if !mon.friendly_name.is_empty() {
             mon.friendly_name.clone()
+        } else if !mon.description.is_empty() {
+            mon.description.clone()
         } else {
             "Monitor".to_string()
         };
@@ -496,31 +498,9 @@ fn set_brightness_blocking(id: &str, value: u8) -> Result<(), BackendError> {
     match kind {
         "wmi" => unsafe { wmi::set_wmi_brightness(val, value) }.map_err(backend_io),
         "ddcci" => {
-            let monitors = unsafe { ddc::enumerate() }.map_err(backend_io)?;
-            let mon = monitors
-                .into_iter()
-                .find(|m| m.id == id)
-                .ok_or_else(|| not_found(id))?;
-            let max = mon.max.max(1);
-            let hw = denormalize(value, max);
-            unsafe {
-                let handle = mon.phys.first_handle();
-                match ddc::set_vcp(handle, ddc::BRIGHTNESS_VCP, hw) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        // Фолбэк: dxva2 high-level SetMonitorBrightness (работает без сырого VCP).
-                        tracing::warn!(
-                            device = %id,
-                            error = %e,
-                            "SetVCPFeature(0x10) failed; trying dxva2 SetMonitorBrightness"
-                        );
-                        ddc::set_brightness_dxva2(handle, hw).map_err(|e2| {
-                            BackendError::Transient(format!("{e}; dxva2 fallback: {e2}"))
-                        })?;
-                    }
-                }
-            }
-            Ok(())
+            // val — szDevice (`\\.\DISPLAY1`) из id "ddcci|\\.\DISPLAY1". Прямой
+            // вызов по HMONITOR вместо полного ddc::enumerate() на каждый шаг drag.
+            unsafe { ddc::set_brightness_by_device(val, value) }.map_err(backend_io)
         }
         "sdr" => {
             let displays = unsafe { display::enumerate_displays() }.map_err(backend_io)?;
