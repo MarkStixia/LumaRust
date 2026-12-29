@@ -106,6 +106,73 @@ pub fn find_hwnd_by_title(title: &str) -> Option<HWND> {
     }
 }
 
+thread_local! {
+    static ANY_FIND: std::cell::RefCell<Option<(Vec<String>, HWND)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Найти HWND окна этого процесса, заголовок которого содержит одну из подстрок
+/// `needles` (язык-независимо: передаём и RU-, и EN-вариант). Заголовки Slint-окон
+/// меняются вместе с L10n.ru, поэтому точное сравнение не подходит.
+pub fn find_hwnd_by_title_any(needles: &[&str]) -> Option<HWND> {
+    unsafe {
+        ANY_FIND.with(|f| {
+            *f.borrow_mut() = Some((
+                needles.iter().map(|s| s.to_string()).collect(),
+                HWND::default(),
+            ))
+        });
+        let _ = EnumWindows(Some(any_enum_window_cb), LPARAM(0));
+        let found = ANY_FIND
+            .with(|f| f.borrow().as_ref().map(|c| c.1))
+            .unwrap_or_default();
+        if found.0.is_null() {
+            None
+        } else {
+            Some(found)
+        }
+    }
+}
+
+unsafe extern "system" fn any_enum_window_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let needles = ANY_FIND.with(|f| {
+        let c = f.borrow();
+        let c = c.as_ref().expect("ANY_FIND context set before EnumWindows");
+        c.0.clone()
+    });
+    let mut proc_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut proc_pid));
+    if proc_pid != GetCurrentProcessId() {
+        return BOOL::from(true);
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return BOOL::from(true);
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    if copied > 0 {
+        let text = String::from_utf16_lossy(&buf[..copied as usize]);
+        if needles.iter().any(|n| text.contains(n.as_str())) {
+            ANY_FIND.with(|f| {
+                f.borrow_mut().as_mut().expect("ANY_FIND context set").1 = hwnd;
+            });
+            return BOOL::from(false);
+        }
+    }
+    BOOL::from(true)
+}
+
+/// HWND окна Settings: «Настройки» (RU) / «Settings» (EN).
+pub fn find_settings_hwnd() -> Option<HWND> {
+    find_hwnd_by_title_any(&["Настройки", "Settings"])
+}
+
+/// HWND окна контекстного меню трея: «Меню» (RU) / «Menu» (EN).
+pub fn find_menu_hwnd() -> Option<HWND> {
+    find_hwnd_by_title_any(&["Меню", "Menu"])
+}
+
 unsafe extern "system" fn enum_window_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     let (pid, title) = FIND.with(|f| {
         let c = f.borrow();

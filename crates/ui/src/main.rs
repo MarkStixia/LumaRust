@@ -837,7 +837,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             }
             // Win11 backdrop для Settings (применяется сразу после создания HWND).
             #[cfg(target_os = "windows")]
-            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+            if let Some(hwnd) = win_native::find_settings_hwnd() {
                 let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
                 let mica = win_native::apply_settings_dwm(hwnd, dark);
                 s.set_mica(mica);
@@ -881,7 +881,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
                             win_native::set_dark_mode(hwnd, dark);
                         }
-                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                        if let Some(hwnd) = win_native::find_settings_hwnd() {
                             win_native::set_dark_mode(hwnd, dark);
                         }
                     }
@@ -1190,7 +1190,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             // Win11: dark mode + backdrop применяются после show(), когда HWND реален
             // (ленивое создание: до show() HWND ещё не существует).
             #[cfg(target_os = "windows")]
-            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+            if let Some(hwnd) = win_native::find_settings_hwnd() {
                 let dark = s.get_theme() == 0;
                 let mica = win_native::apply_settings_dwm(hwnd, dark);
                 s.set_mica(mica);
@@ -1713,7 +1713,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         }
                         let _ = s.window().show();
                         #[cfg(target_os = "windows")]
-                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                        if let Some(hwnd) = win_native::find_settings_hwnd() {
                             let dark = s.get_theme() == 0;
                             let mica = win_native::apply_settings_dwm(hwnd, dark);
                             s.set_mica(mica);
@@ -1847,7 +1847,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         let theme = theme_from_pref(&cfg_lock(&cfg_c).theme);
                         m.set_theme(theme);
                         let _ = win.show();
-                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Menu") {
+                        if let Some(hwnd) = win_native::find_menu_hwnd() {
                             let dark = theme == 0;
                             win_native::apply_flyout_dwm(hwnd, dark);
                             win_native::make_flyout_toolwindow_topmost(hwnd);

@@ -44,6 +44,10 @@ export global Theme {
 export global L10n {
     in-out property <bool> ru: false;
 
+    // --- Заголовки окон ---
+    in-out property <string> settings-window-title: ru ? "LumaRust — Настройки" : "LumaRust Settings";
+    in-out property <string> menu-window-title: ru ? "LumaRust — Меню" : "LumaRust Menu";
+
     // --- Tray context menu ---
     in-out property <string> show-flyout: ru ? "Показать Flyout" : "Show Flyout";
     in-out property <string> hide-flyout: ru ? "Скрыть Flyout" : "Hide Flyout";
@@ -52,8 +56,8 @@ export global L10n {
     in-out property <string> quit: ru ? "Выход" : "Quit";
 
     // --- Flyout ---
-    in-out property <string> link-all: ru ? "Связать все дисплеи" : "Link all displays";
-    in-out property <string> rescan-displays: ru ? "Пересканировать дисплеи" : "Rescan displays";
+    in-out property <string> link-all: ru ? "Связать мониторы" : "Link monitors";
+    in-out property <string> rescan-displays: ru ? "Обновить" : "Refresh";
     in-out property <string> hide: ru ? "Скрыть" : "Hide";
     in-out property <string> no-displays: ru ? "Дисплеи не найдены" : "No displays detected";
     in-out property <string> night-subzero: ru ? "Ночь / Sub-Zero" : "Night / Sub-Zero";
@@ -138,23 +142,25 @@ component HeaderButton {
         }
     }
 
-    // Тултип: right-aligned к кнопке (mockup header [data-tip]{right:0}).
+    // Тултип: auto-width по тексту, right-aligned к кнопке (x clamp в 0).
     if touch-area.has-hover && root.tooltip != "":
         Rectangle {
-            x: parent.width - 120px;
+            x: min(0px, parent.width - self.width);
             y: 32px;
-            width: 120px;
-            height: 24px;
+            width: tt.preferred-width + 16px; // padding 8px слева/справа
+            height: tt.preferred-height + 8px; // padding 4px сверху/снизу
             border-radius: 4px;
             background: palette.surface-card;
             border-color: palette.stroke;
             border-width: 1px;
-            Text {
-                width: 100%;
-                height: 100%;
+            tt := Text {
                 text: root.tooltip;
                 color: palette.text-secondary;
                 font-size: 12px;
+                x: 8px;
+                y: 4px;
+                width: parent.width - 16px;
+                height: parent.height - 8px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -614,11 +620,11 @@ export component Settings inherits Window {
         on-accent: Theme.on-accent;
     }
 
-    title: "LumaRust Settings";
-    min-width: 520px;
-    min-height: 420px;
+    title: L10n.settings-window-title;
+    min-width: 540px;
+    min-height: 460px;
     preferred-width: 680px;
-    preferred-height: 500px;
+    preferred-height: 620px;
 
     Rectangle {
         width: 100%;
@@ -1010,7 +1016,7 @@ export component TrayMenu inherits Window {
         on-accent: Theme.on-accent;
     }
 
-    title: "LumaRust Menu";
+    title: L10n.menu-window-title;
     width: 200px;
     height: 152px;
     no-frame: true;
