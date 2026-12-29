@@ -21,6 +21,9 @@ pub struct Config {
     /// Тема интерфейса: `"System"` | `"Dark"` | `"Light"`.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Язык интерфейса: `"System"` | `"Russian"` | `"English"`.
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Связывать яркость всех мониторов (двигать ползунок — менять все).
     #[serde(default)]
     pub link_default: bool,
@@ -41,6 +44,7 @@ impl Default for Config {
             startup_minimized: false,
             sub_zero: false,
             theme: default_theme(),
+            language: default_language(),
             link_default: false,
             autostart: false,
             monitors: HashMap::new(),
@@ -50,6 +54,10 @@ impl Default for Config {
 }
 
 fn default_theme() -> String {
+    "System".to_owned()
+}
+
+fn default_language() -> String {
     "System".to_owned()
 }
 

@@ -36,6 +36,68 @@ export global Theme {
     in-out property <color> on-accent: #003049;
 }
 
+// Блок 5: локализация RU/EN. Глобал L10n задаёт язык (`ru`) и все строки UI
+// через тернарник `ru ? "рус" : "eng"`. Rust выставляет `ru` из системного языка
+// (GetUserDefaultUILanguage / LANG) или из настройки Config.language.
+// Объявлен в корне -> exported -> runtime-глобал (как Theme), чтобы Rust мог
+// `flyout.global::<L10n>().set_ru(...)`.
+export global L10n {
+    in-out property <bool> ru: false;
+
+    // --- Tray context menu ---
+    in-out property <string> show-flyout: ru ? "Показать Flyout" : "Show Flyout";
+    in-out property <string> hide-flyout: ru ? "Скрыть Flyout" : "Hide Flyout";
+    in-out property <string> rescan: ru ? "Пересканировать" : "Rescan";
+    in-out property <string> settings: ru ? "Настройки" : "Settings";
+    in-out property <string> quit: ru ? "Выход" : "Quit";
+
+    // --- Flyout ---
+    in-out property <string> link-all: ru ? "Связать все дисплеи" : "Link all displays";
+    in-out property <string> rescan-displays: ru ? "Пересканировать дисплеи" : "Rescan displays";
+    in-out property <string> hide: ru ? "Скрыть" : "Hide";
+    in-out property <string> no-displays: ru ? "Дисплеи не найдены" : "No displays detected";
+    in-out property <string> night-subzero: ru ? "Ночь / Sub-Zero" : "Night / Sub-Zero";
+    in-out property <string> reset: ru ? "Сброс" : "Reset";
+    in-out property <string> status-found: ru ? "Найдено дисплеев: %1" : "Found %1 displays";
+
+    // --- Settings: вкладки ---
+    in-out property <string> tab-general: ru ? "Общие" : "General";
+    in-out property <string> tab-monitors: ru ? "Мониторы" : "Monitors";
+    in-out property <string> tab-hotkeys: ru ? "Горячие клавиши" : "Hotkeys";
+
+    // --- Settings: Общие ---
+    in-out property <string> launch-startup: ru ? "Запускать при старте" : "Launch at startup";
+    in-out property <string> launch-startup-desc: ru ? "Запускать LumaRust автоматически при входе в систему" : "Start LumaRust automatically when you sign in";
+    in-out property <string> link-default: ru ? "Связывать дисплеи по умолчанию" : "Link displays by default";
+    in-out property <string> link-default-desc: ru ? "Применять изменения яркости ко всем дисплеям сразу" : "Apply brightness changes to every display at once";
+    in-out property <string> theme: ru ? "Тема" : "Theme";
+    in-out property <string> theme-system: ru ? "Системная" : "System";
+    in-out property <string> theme-dark: ru ? "Тёмная" : "Dark";
+    in-out property <string> theme-light: ru ? "Светлая" : "Light";
+    in-out property <string> language: ru ? "Язык" : "Language";
+    in-out property <string> lang-system: ru ? "Системный" : "System";
+    in-out property <string> lang-ru: ru ? "Русский" : "Russian";
+    in-out property <string> lang-en: ru ? "English" : "English";
+
+    // --- Settings: Мониторы ---
+    in-out property <string> hide-from-flyout: ru ? "Скрыть из Flyout" : "Hide from flyout";
+    in-out property <string> subzero-dimming: ru ? "Затемнение Sub-Zero" : "Sub-Zero dimming";
+    in-out property <string> dimming-mode: ru ? "Режим затемнения" : "Dimming mode";
+    in-out property <string> mode-overlay: ru ? "Оверлей (скрыт от захвата)" : "Overlay (hidden from capture)";
+    in-out property <string> mode-gamma: ru ? "Gamma LUT" : "Gamma LUT";
+
+    // --- Settings: Горячие клавиши ---
+    in-out property <string> hotkeys-desc: ru ? "Глобальные горячие клавиши работают, когда Flyout скрыт. Нажмите «Изменить», затем нужную комбинацию." : "Global hotkeys work while the flyout is hidden. Click Change, then press the desired combination.";
+    in-out property <string> hotkey-increase: ru ? "Увеличить яркость" : "Increase brightness";
+    in-out property <string> hotkey-decrease: ru ? "Уменьшить яркость" : "Decrease brightness";
+    in-out property <string> hotkey-reset: ru ? "Экстренный сброс" : "Emergency reset";
+    in-out property <string> press-keys: ru ? "Нажмите клавиши…" : "Press keys…";
+    in-out property <string> change: ru ? "Изменить" : "Change";
+
+    // --- Бейджи строк монитора ---
+    in-out property <string> badge-software: ru ? "ПО" : "SW";
+}
+
 // 28×28 icon button in the flyout header (vector Path icon), hover tooltip.
 component HeaderButton {
     in property <string> commands;
@@ -314,7 +376,7 @@ export component Flyout inherits Window {
             HeaderButton {
                 // two interlocking chain links
                 commands: "M2,8 A3.5,2.5 0 1,1 9,8 A3.5,2.5 0 1,1 2,8 M7,8 A3.5,2.5 0 1,1 14,8 A3.5,2.5 0 1,1 7,8";
-                tooltip: "Link all displays";
+                tooltip: L10n.link-all;
                 theme: root.theme;
                 active: root.linked;
                 clicked => {
@@ -325,21 +387,21 @@ export component Flyout inherits Window {
             HeaderButton {
                 // refresh / rescan arrow
                 commands: "M8,3 A5,5 0 1,1 3.5,6 M3.5,2.5 L3.5,6.5 L7.5,6.5";
-                tooltip: "Rescan displays";
+                tooltip: L10n.rescan-displays;
                 theme: root.theme;
                 clicked => { root.rescan-clicked(); }
             }
             HeaderButton {
                 // gear (circle + rays)
                 commands: "M8,4 A4,4 0 1,1 8,12 A4,4 0 1,1 8,4 M8,1 L8,3 M8,13 L8,15 M1,8 L3,8 M13,8 L15,8 M3.5,3.5 L5,5 M11,11 L12.5,12.5 M12.5,3.5 L11,5 M5,11 L3.5,12.5";
-                tooltip: "Settings";
+                tooltip: L10n.settings;
                 theme: root.theme;
                 clicked => { root.open-settings(); }
             }
             HeaderButton {
                 // vector × (hide flyout)
                 commands: "M4,4 L12,12 M12,4 L4,12";
-                tooltip: "Hide";
+                tooltip: L10n.hide;
                 theme: root.theme;
                 clicked => { root.hide-clicked(); }
             }
@@ -382,7 +444,7 @@ export component Flyout inherits Window {
                         Text {
                             width: 100%;
                             height: 100%;
-                            text: "No displays detected";
+                            text: L10n.no-displays;
                             color: palette.text-secondary;
                             font-size: 14px;
                             horizontal-alignment: center;
@@ -405,6 +467,7 @@ export component Flyout inherits Window {
                                 theme: root.theme;
                                 accent: Theme.accent;
                                 on-accent: Theme.on-accent;
+                                badge-label: L10n.badge-software;
                                 brightness-changed(v) => {
                                     root.brightness-changed(item.id, v);
                                 }
@@ -425,7 +488,7 @@ export component Flyout inherits Window {
             padding-top: 8px;
             padding-bottom: 4px;
             PillButton {
-                text: "Night / Sub-Zero";
+                text: L10n.night-subzero;
                 show-moon: true;
                 any-night: root.any-night;
                 theme: root.theme;
@@ -436,7 +499,7 @@ export component Flyout inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
             PillButton {
-                text: "Reset";
+                text: L10n.reset;
                 enabled: root.reset-enabled;
                 theme: root.theme;
                 clicked => { root.reset-clicked(); }
@@ -507,7 +570,7 @@ component HotkeyCard {
                     x: 12px;
                     width: parent.width - 24px;
                     height: 100%;
-                    text: scope.has-focus ? "Press keys…" : "Change";
+                    text: scope.has-focus ? L10n.press-keys : L10n.change;
                     font-size: 13px;
                     color: palette.text-primary;
                     vertical-alignment: center;
@@ -528,6 +591,7 @@ export component Settings inherits Window {
     in-out property <bool> autostart: true;
     in-out property <bool> link-default: false;
     in-out property <string> theme-pref: "System";
+    in-out property <string> language-pref: "System";
     in property <string> hotkey-increase: "Ctrl+Alt+Up";
     in property <string> hotkey-decrease: "Ctrl+Alt+Down";
     in property <string> hotkey-reset: "Ctrl+Alt+Shift+0";
@@ -538,6 +602,7 @@ export component Settings inherits Window {
 
     callback close-settings;
     callback theme-pref-changed;
+    callback language-changed;
     callback autostart-changed;
     callback link-default-changed;
     callback monitor-hidden-toggled(string, bool);
@@ -581,19 +646,19 @@ export component Settings inherits Window {
                     padding: 8px;
                     spacing: 4px;
                     NavButton {
-                        text: "General";
+                        text: L10n.tab-general;
                         selected: root.tab == 0;
                         theme: root.theme;
                         clicked => { root.tab = 0; }
                     }
                     NavButton {
-                        text: "Monitors";
+                        text: L10n.tab-monitors;
                         selected: root.tab == 1;
                         theme: root.theme;
                         clicked => { root.tab = 1; }
                     }
                     NavButton {
-                        text: "Hotkeys";
+                        text: L10n.tab-hotkeys;
                         selected: root.tab == 2;
                         theme: root.theme;
                         clicked => { root.tab = 2; }
@@ -620,7 +685,7 @@ export component Settings inherits Window {
                         spacing: 8px;
 
                         Text {
-                            text: root.tab == 0 ? "General" : (root.tab == 1 ? "Monitors" : "Hotkeys");
+                            text: root.tab == 0 ? L10n.tab-general : (root.tab == 1 ? L10n.tab-monitors : L10n.tab-hotkeys);
                             font-size: 20px;
                             font-weight: 600;
                             color: palette.text-primary;
@@ -642,12 +707,12 @@ export component Settings inherits Window {
                                             vertical-stretch: 1;
                                             spacing: 2px;
                                             Text {
-                                                text: "Launch at startup";
+                                                text: L10n.launch-startup;
                                                 font-size: 14px;
                                                 color: palette.text-primary;
                                             }
                                             Text {
-                                                text: "Start LumaRust automatically when you sign in";
+                                                text: L10n.launch-startup-desc;
                                                 font-size: 12px;
                                                 color: palette.text-secondary;
                                                 wrap: word-wrap;
@@ -672,12 +737,12 @@ export component Settings inherits Window {
                                             vertical-stretch: 1;
                                             spacing: 2px;
                                             Text {
-                                                text: "Link displays by default";
+                                                text: L10n.link-default;
                                                 font-size: 14px;
                                                 color: palette.text-primary;
                                             }
                                             Text {
-                                                text: "Apply brightness changes to every display at once";
+                                                text: L10n.link-default-desc;
                                                 font-size: 12px;
                                                 color: palette.text-secondary;
                                                 wrap: word-wrap;
@@ -698,19 +763,45 @@ export component Settings inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Text {
-                                            text: "Theme";
+                                            text: L10n.theme;
                                             font-size: 14px;
                                             color: palette.text-primary;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
                                         }
                                         ComboBox {
-                                            model: ["System", "Dark", "Light"];
+                                            model: [L10n.theme-system, L10n.theme-dark, L10n.theme-light];
                                             current-index: root.theme-pref == "System" ? 0
                                                          : (root.theme-pref == "Dark" ? 1 : 2);
                                             selected(value) => {
-                                                root.theme-pref = value;
+                                                // Маппинг локализованной метки -> внутреннее значение.
+                                                root.theme-pref = value == L10n.theme-system ? "System"
+                                                    : (value == L10n.theme-dark ? "Dark" : "Light");
                                                 root.theme-pref-changed();
+                                            }
+                                            width: 140px;
+                                        }
+                                    }
+                                }
+                                Card {
+                                    theme: root.theme;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: L10n.language;
+                                            font-size: 14px;
+                                            color: palette.text-primary;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        ComboBox {
+                                            model: [L10n.lang-system, L10n.lang-ru, L10n.lang-en];
+                                            current-index: root.language-pref == "System" ? 0
+                                                         : (root.language-pref == "Russian" ? 1 : 2);
+                                            selected(value) => {
+                                                root.language-pref = value == L10n.lang-system ? "System"
+                                                    : (value == L10n.lang-ru ? "Russian" : "English");
+                                                root.language-changed();
                                             }
                                             width: 140px;
                                         }
@@ -763,7 +854,7 @@ export component Settings inherits Window {
                                             HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
-                                                    text: "Hide from flyout";
+                                                    text: L10n.hide-from-flyout;
                                                     font-size: 13px;
                                                     color: palette.text-secondary;
                                                     vertical-alignment: center;
@@ -783,7 +874,7 @@ export component Settings inherits Window {
                                             HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
-                                                    text: "Sub-Zero dimming";
+                                                    text: L10n.subzero-dimming;
                                                     font-size: 13px;
                                                     color: palette.text-secondary;
                                                     vertical-alignment: center;
@@ -803,14 +894,14 @@ export component Settings inherits Window {
                                             HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
-                                                    text: "Dimming mode";
+                                                    text: L10n.dimming-mode;
                                                     font-size: 13px;
                                                     color: palette.text-secondary;
                                                     vertical-alignment: center;
                                                     horizontal-stretch: 1;
                                                 }
                                                 ComboBox {
-                                                    model: ["Overlay (hidden from capture)", "Gamma LUT"];
+                                                    model: [L10n.mode-overlay, L10n.mode-gamma];
                                                     current-index: item.gamma-ramp ? 1 : 0;
                                                     selected(value) => {
                                                         root.monitor-mode-changed(item.id, value);
@@ -828,25 +919,25 @@ export component Settings inherits Window {
                                 spacing: 12px;
 
                                 Text {
-                                    text: "Global hotkeys work while the flyout is hidden. Click Change, then press the desired combination.";
+                                    text: L10n.hotkeys-desc;
                                     font-size: 12px;
                                     color: palette.text-secondary;
                                     wrap: word-wrap;
                                 }
                                 HotkeyCard {
-                                    label: "Increase brightness";
+                                    label: L10n.hotkey-increase;
                                     combo: root.hotkey-increase;
                                     theme: root.theme;
                                     captured(raw, mods) => { root.hotkey-captured("increase", raw, mods); }
                                 }
                                 HotkeyCard {
-                                    label: "Decrease brightness";
+                                    label: L10n.hotkey-decrease;
                                     combo: root.hotkey-decrease;
                                     theme: root.theme;
                                     captured(raw, mods) => { root.hotkey-captured("decrease", raw, mods); }
                                 }
                                 HotkeyCard {
-                                    label: "Emergency reset";
+                                    label: L10n.hotkey-reset;
                                     combo: root.hotkey-reset;
                                     theme: root.theme;
                                     captured(raw, mods) => { root.hotkey-captured("reset", raw, mods); }
@@ -949,21 +1040,21 @@ export component TrayMenu inherits Window {
         spacing: 0;
 
         MenuItem {
-            text: root.flyout-visible ? "Hide Flyout" : "Show Flyout";
+            text: root.flyout-visible ? L10n.hide-flyout : L10n.show-flyout;
             theme: root.theme;
             accent: Theme.accent;
             on-accent: Theme.on-accent;
             clicked => { root.toggle-clicked(); }
         }
         MenuItem {
-            text: "Rescan";
+            text: L10n.rescan;
             theme: root.theme;
             accent: Theme.accent;
             on-accent: Theme.on-accent;
             clicked => { root.rescan-clicked(); }
         }
         MenuItem {
-            text: "Settings";
+            text: L10n.settings;
             theme: root.theme;
             accent: Theme.accent;
             on-accent: Theme.on-accent;
@@ -976,7 +1067,7 @@ export component TrayMenu inherits Window {
             background: palette.stroke;
         }
         MenuItem {
-            text: "Quit";
+            text: L10n.quit;
             theme: root.theme;
             accent: Theme.accent;
             on-accent: Theme.on-accent;

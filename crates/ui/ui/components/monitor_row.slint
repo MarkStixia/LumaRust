@@ -16,6 +16,8 @@ export component MonitorRow {
     // Системный акцент Windows — пробрасывается инстанциацией из Theme.
     in property <color> accent: #60CDFF;
     in property <color> on-accent: #003049;
+    // Метка SW-бейджа (локализуется из L10n в settings.slint).
+    in property <string> badge-label: "SW";
 
     callback brightness-changed(float);
 
@@ -61,7 +63,7 @@ export component MonitorRow {
                     border-color: palette.accent;
                     border-width: 1px;
                     Text {
-                        text: "SW";
+                        text: badge-label;
                         color: palette.accent;
                         font-size: 11px;
                         font-weight: 600;

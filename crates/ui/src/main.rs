@@ -498,6 +498,68 @@ fn apply_system_theme(flyout: &Flyout) {
 #[cfg(not(target_os = "windows"))]
 fn apply_system_theme(_flyout: &Flyout) {}
 
+/// System → реальный язык UI Windows (LANG_RUSSIAN primary id = 0x19);
+/// иначе по env LANG/LC_ALL (macOS/Linux).
+#[cfg(target_os = "windows")]
+fn system_language_is_russian() -> bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    let lang = unsafe { GetUserDefaultUILanguage() };
+    (lang & 0x3FF) == 0x19
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_language_is_russian() -> bool {
+    std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .map(|v| v.to_lowercase().contains("ru"))
+        .unwrap_or(false)
+}
+
+/// Язык интерфейса: "Russian" -> true, "English" -> false, "System" -> системный.
+fn language_is_russian(pref: &str) -> bool {
+    match pref {
+        "Russian" => true,
+        "English" => false,
+        _ => system_language_is_russian(),
+    }
+}
+
+/// Выставляет язык (ru) в глобал `L10n` (общий для всех окон compilation unit).
+fn apply_language(flyout: &Flyout, pref: &str) {
+    let ru = language_is_russian(pref);
+    flyout.global::<L10n>().set_ru(ru);
+}
+
+/// Локализованные статус-строки футера (toast) по языку.
+fn status_rescanning(lang: &str) -> String {
+    if language_is_russian(lang) {
+        "Пересканирование дисплеев…".to_owned()
+    } else {
+        "Rescanning displays…".to_owned()
+    }
+}
+fn status_found(lang: &str, count: usize) -> String {
+    if language_is_russian(lang) {
+        format!("Найдено дисплеев: {}", count)
+    } else {
+        format!("Found {} displays", count)
+    }
+}
+fn status_rescan_failed(lang: &str, e: &str) -> String {
+    if language_is_russian(lang) {
+        format!("Сбой пересканирования: {e}")
+    } else {
+        format!("Rescan failed: {e}")
+    }
+}
+fn status_reset_done(lang: &str) -> String {
+    if language_is_russian(lang) {
+        "Программное затемнение сброшено".to_owned()
+    } else {
+        "Software dimming reset".to_owned()
+    }
+}
+
 /// Логическая высота Flyout по числу видимых мониторов. Окно подстраивается
 /// под контент (header 40 + padding 20 + footer 44 + normal*56 + sub-zero*72
 /// + (rows-1)*8 spacing), clamp 160..440; +32 если виден status-toast.
@@ -610,6 +672,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     tracing::info!("slint flyout window created");
     // Системный акцент + режим Windows в глобал Theme — один раз на старте.
     apply_system_theme(&flyout);
+    // Язык интерфейса (L10n.ru) из config.language — один раз на старте.
+    apply_language(&flyout, &cfg_lock(&cfg).language);
 
     let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -736,6 +800,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 s.set_autostart(c.autostart);
                 s.set_link_default(c.link_default);
                 s.set_theme_pref(c.theme.clone().into());
+                s.set_language_pref(c.language.clone().into());
                 s.set_hotkey_increase(c.hotkeys.increase.clone().into());
                 s.set_hotkey_decrease(c.hotkeys.decrease.clone().into());
                 s.set_hotkey_reset(c.hotkeys.reset.clone().into());
@@ -788,6 +853,31 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
                             win_native::set_dark_mode(hwnd, dark);
                         }
+                    }
+                }
+            });
+
+            // --- Язык (System/Russian/English): L10n.ru + config ---
+            s.on_language_changed({
+                let cfg = cfg.clone();
+                let flyout_weak_cell = flyout_weak_cell.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let pref = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_language_pref().to_string())
+                        .unwrap_or_else(|| "System".to_string());
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).language = pref.clone();
+                    save_cfg(&cfg);
+                    if let Some(f) = flyout_weak_cell
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .and_then(|w| w.upgrade())
+                    {
+                        apply_language(&f, &pref);
                     }
                 }
             });
@@ -1096,10 +1186,10 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     let handle_rescan = handle.clone();
     let cfg_rescan = cfg.clone();
     flyout.on_rescan_clicked(move || {
-        if let Some(f) = flyout_rescan.upgrade() {
-            f.set_status_text("Rescanning displays…".into());
-        }
         let cfg_snap = cfg_rescan.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(f) = flyout_rescan.upgrade() {
+            f.set_status_text(status_rescanning(&cfg_snap.language).into());
+        }
         let worker = worker_rescan.clone();
         let items = items_rescan.clone();
         let refresh = refresh_rescan.clone();
@@ -1115,13 +1205,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     );
                     refresh();
                     if let Some(f) = fw.upgrade() {
-                        f.set_status_text(format!("Found {} displays", monitors.len()).into());
+                        f.set_status_text(status_found(&cfg_snap.language, monitors.len()).into());
                     }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "rescan failed");
                     if let Some(f) = fw.upgrade() {
-                        f.set_status_text(format!("Rescan failed: {e}").into());
+                        f.set_status_text(
+                            status_rescan_failed(&cfg_snap.language, &e.to_string()).into(),
+                        );
                     }
                 }
             });
@@ -1220,6 +1312,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     let flyout_reset = flyout.as_weak();
     let items_reset = items.clone();
     let refresh_reset = refresh.clone();
+    let cfg_reset = cfg.clone();
     flyout.on_reset_clicked(move || {
         backend_reset.reset_software();
         notifier_reset.fire();
@@ -1239,7 +1332,12 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         }
         refresh_reset();
         if let Some(f) = flyout_reset.upgrade() {
-            f.set_status_text("Software dimming reset".into());
+            let lang = cfg_reset
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .language
+                .clone();
+            f.set_status_text(status_reset_done(&lang).into());
             f.set_any_night(false);
             f.set_reset_enabled(false);
             f.set_night_active(false);
@@ -1522,7 +1620,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             refresh();
                             if let Some(f) = fw.upgrade() {
                                 f.set_status_text(
-                                    format!("Found {} displays", monitors.len()).into(),
+                                    status_found(&cfg_snap.language, monitors.len()).into(),
                                 );
                             }
                         }
