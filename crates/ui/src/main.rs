@@ -1666,9 +1666,45 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         }
     });
     #[cfg(target_os = "windows")]
+    let on_power_rescan: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let worker = worker.clone();
+        let items = items.clone();
+        let refresh = refresh.clone();
+        let cfg = cfg.clone();
+        let handle = handle.clone();
+        move || {
+            // Вызывается из wndproc-потока (после 2 c задержки) — планируем rescan
+            // в event loop. Мониторы могли сменить режим после сна/смены разрешения.
+            let worker = worker.clone();
+            let items = items.clone();
+            let refresh = refresh.clone();
+            let cfg = cfg.clone();
+            let handle = handle.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let cfg_snap = cfg.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                handle.spawn(async move {
+                    let result = worker.list_monitors().await;
+                    let _ = slint::invoke_from_event_loop(move || match result {
+                        Ok(monitors) => {
+                            rebuild_items(
+                                &mut items.lock().unwrap_or_else(|p| p.into_inner()),
+                                &monitors,
+                                &cfg_snap,
+                            );
+                            refresh();
+                            tracing::info!("power/display rescan: {} monitor(s)", monitors.len());
+                        }
+                        Err(e) => tracing::warn!(error = %e, "power/display rescan failed"),
+                    });
+                });
+            });
+        }
+    });
+    #[cfg(target_os = "windows")]
     let ensure_flyout_decor: Arc<dyn Fn() + Send + Sync> = Arc::new({
         let done = flyout_dwm_done.clone();
         let on_hide = on_hide_focus.clone();
+        let on_power_rescan = on_power_rescan.clone();
         let flyout_weak = flyout.as_weak();
         move || {
             if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1681,7 +1717,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
                 win_native::apply_flyout_dwm(hwnd, dark);
                 win_native::make_flyout_toolwindow_topmost(hwnd);
-                win_native::subclass_hide_on_focus_loss(hwnd, on_hide.clone());
+                win_native::subclass_hide_on_focus_loss(
+                    hwnd,
+                    on_hide.clone(),
+                    on_power_rescan.clone(),
+                );
             }
         }
     });
@@ -1894,6 +1934,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 let or = on_rescan.clone();
                 let ox = on_exit.clone();
                 let cfg_c = cfg_m.clone();
+                let opr = on_power_rescan.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
                     if g.is_none() {
@@ -1976,7 +2017,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                                     }
                                 }
                             });
-                            win_native::subclass_menu_hide_on_focus_loss(hwnd, hide_cb);
+                            win_native::subclass_menu_hide_on_focus_loss(
+                                hwnd,
+                                hide_cb,
+                                opr.clone(),
+                            );
                             win_native::show_menu_window(hwnd, x, y, phys_w, phys_h);
                         }
                     }

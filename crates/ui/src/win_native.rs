@@ -39,8 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_DISPLAYCHANGE, WM_KILLFOCUS,
+    WM_POWERBROADCAST, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
@@ -53,6 +53,9 @@ const RUN_VALUE: &str = "LumaRust";
 struct SubclassCtx {
     orig: isize,
     on_hide: Arc<dyn Fn() + Send + Sync>,
+    /// Колбэк на WM_POWERBROADCAST (resume) / WM_DISPLAYCHANGE: отложенный rescan
+    /// мониторов (устройство могло сменить режим/разрешение при выходе из сна).
+    on_power_rescan: Arc<dyn Fn() + Send + Sync>,
     /// Метка времени последнего показа flyout (мс от Unix-epoch). Cooldown 350 мс
     /// считает от показа: не скрывать flyout сразу после открытия (фокус-перехваты).
     last_show_ms: std::cell::Cell<u128>,
@@ -381,13 +384,18 @@ pub fn trim_working_set() {
 
 /// Subclass'нуть wndproc flyout'а: при потере фокуса (клик в другое окно,
 /// Alt+Tab) — вызвать `on_hide` (скрыть, не выходя из приложения).
-pub fn subclass_hide_on_focus_loss(hwnd: HWND, on_hide: Arc<dyn Fn() + Send + Sync>) {
+pub fn subclass_hide_on_focus_loss(
+    hwnd: HWND,
+    on_hide: Arc<dyn Fn() + Send + Sync>,
+    on_power_rescan: Arc<dyn Fn() + Send + Sync>,
+) {
     unsafe {
         let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = flyout_wndproc;
         SUBCLASS.with(|s| {
             *s.borrow_mut() = Some(SubclassCtx {
                 orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
                 on_hide,
+                on_power_rescan,
                 last_show_ms: std::cell::Cell::new(0),
             });
         });
@@ -448,6 +456,44 @@ unsafe extern "system" fn flyout_wndproc(
                 });
             }
         }
+        WM_POWERBROADCAST => {
+            // PBT_APMRESUMECRITICAL=6, PBT_APMRESUMESUSPEND=7, PBT_APMRESUMEAUTOMATIC=0x12:
+            // устройство вышло из сна — отложенный (~2 c) rescan мониторов.
+            const PBT_APMRESUMECRITICAL: usize = 6;
+            const PBT_APMRESUMESUSPEND: usize = 7;
+            const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+            let pbt = wparam.0 as usize;
+            if pbt == PBT_APMRESUMECRITICAL
+                || pbt == PBT_APMRESUMESUSPEND
+                || pbt == PBT_APMRESUMEAUTOMATIC
+            {
+                tracing::info!("power: resume (pbt={pbt}), schedule delayed rescan");
+                SUBCLASS.with(|s| {
+                    if let Some(c) = s.borrow().as_ref() {
+                        let cb = c.on_power_rescan.clone();
+                        // Отложенный rescan в отдельном потоке: не блокировать wndproc.
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            cb();
+                        });
+                    }
+                });
+            }
+        }
+        WM_DISPLAYCHANGE => {
+            // Сменилось разрешение/монитор — отложенный rescan (устройства ещё
+            // перенастраиваются после смены режима).
+            tracing::info!("display change, schedule delayed rescan");
+            SUBCLASS.with(|s| {
+                if let Some(c) = s.borrow().as_ref() {
+                    let cb = c.on_power_rescan.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        cb();
+                    });
+                }
+            });
+        }
         _ => {}
     }
     // Копируем orig из borrow и ОСВОБОЖДАЕМ guard до CallWindowProcW: иначе
@@ -466,13 +512,18 @@ unsafe extern "system" fn flyout_wndproc(
 
 /// Subclass'нуть wndproc окна меню трея: при потере фокуса / деактивации
 /// приложения — скрыть меню (аналог flyout, но свой thread-local контекст).
-pub fn subclass_menu_hide_on_focus_loss(hwnd: HWND, on_hide: Arc<dyn Fn() + Send + Sync>) {
+pub fn subclass_menu_hide_on_focus_loss(
+    hwnd: HWND,
+    on_hide: Arc<dyn Fn() + Send + Sync>,
+    on_power_rescan: Arc<dyn Fn() + Send + Sync>,
+) {
     unsafe {
         let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = menu_wndproc;
         MENU_SUBCLASS.with(|s| {
             *s.borrow_mut() = Some(SubclassCtx {
                 orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
                 on_hide,
+                on_power_rescan,
                 last_show_ms: std::cell::Cell::new(0),
             });
         });

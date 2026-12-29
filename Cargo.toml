@@ -2,6 +2,15 @@
 resolver = "2"
 members = ["crates/monitor-core", "crates/daemon", "crates/cli", "crates/ui"]
 
+# Release-профиль:thin LTO + 1 codegen unit + оптимизация по размеру + strip.
+# panic="unwind" оставлен осознанно (catch_unwind в wndproc/QA-кодах зависит от него).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = "debuginfo"
+panic = "unwind"
+
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"

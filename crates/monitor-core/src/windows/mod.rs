@@ -159,11 +159,23 @@ pub(crate) async fn adjust_all(backend: &Arc<dyn MonitorBackend>, delta: i8) {
             return;
         }
     };
+    // Дедупликация warn'ов: часть DDC/CI-мониторов (напр. eDP-панель, не отвечающая
+    // на MCCS) валит set_brightness при каждой调节 — шумим warn'ом только один раз
+    // на monitor id, остальные переводим в debug!.
+    static ADJUST_WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let warned =
+        ADJUST_WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     for m in &monitors {
         let cur = m.current_brightness as i8;
         let next = (cur + delta).clamp(0, 100) as u8;
         if let Err(e) = backend.set_brightness(&m.id, next).await {
-            tracing::warn!(%e, id = %m.id.0, "adjust_all: set_brightness failed");
+            let mut w = warned.lock().unwrap_or_else(|p| p.into_inner());
+            if w.insert(m.id.0.clone()) {
+                tracing::warn!(%e, id = %m.id.0, "adjust_all: set_brightness failed (once per monitor)");
+            } else {
+                tracing::debug!(%e, id = %m.id.0, "adjust_all: set_brightness failed (suppressed)");
+            }
         }
     }
 }
@@ -183,10 +195,15 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
     let wmi_list = match unsafe { wmi::enumerate_wmi_brightness() } {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "WMI enumerate failed (WBEM_E_NOT_SUPPORTED / RPC_E_TOO_LATE на десктопах)"
-            );
+            // RPC_E_TOO_LATE (0x80010119) и WBEM_E_NOT_SUPPORTED (0x8004100C) — норма
+            // на десктопах без встроенной панели / при повторной COM-инициализации;
+            // не шумим warn'ом, только debug!.
+            let code = e.code().0 as u32;
+            if code == 0x8001_0119 || code == 0x8004_100C {
+                tracing::debug!(error = %e, "WMI enumerate unsupported (desktop/no builtin panel)");
+            } else {
+                tracing::warn!(error = %e, "WMI enumerate failed");
+            }
             Vec::new()
         }
     };

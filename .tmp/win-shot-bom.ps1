@@ -23,6 +23,8 @@ public static class WS {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out LRECT r);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out LRECT r, int size);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hwnd);
@@ -46,11 +48,38 @@ public static class WS {
         }, IntPtr.Zero);
         return found;
     }
+    // Минимизировать все видимые top-level окна кроме LumaRust (Terminal/PowerShell и пр.),
+    // чтобы они не перекрывали снимок. SW_MINIMIZE = 2.
+    public static int MinimizeOthers() {
+        int n = 0;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            if (!IsWindowVisible(h)) return true;
+            int len = GetWindowTextLength(h);
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 2);
+            GetWindowText(h, sb, len + 2);
+            string t = sb.ToString();
+            if (t.Contains("LumaRust")) return true;
+            System.Text.StringBuilder cls = new System.Text.StringBuilder(256);
+            GetClassName(h, cls, 256);
+            string c = cls.ToString();
+            // Пропускаем панель задач/рабочий стол.
+            if (c == "Shell_TrayWnd" || c == "Progman" || c == "WorkerW") return true;
+            if (len <= 0 && c != "CaskewWindow") return true;
+            ShowWindow(h, 2);
+            n++;
+            return true;
+        }, IntPtr.Zero);
+        return n;
+    }
 }
 "@
 
 # Per-Monitor DPI Aware V2 (-4): coords become physical pixels.
 [WS]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
+
+# Минимизировать чужие окна (Terminal/PowerShell), чтобы не перекрывали снимок.
+[WS]::MinimizeOthers() | Out-Null
+Start-Sleep -Milliseconds 400
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
