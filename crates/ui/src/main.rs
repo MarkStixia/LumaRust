@@ -710,6 +710,12 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let flyout = Flyout::new()?;
     tracing::info!("slint flyout window created");
+    // Ранний toolwindow-патч: окно создаётся как normal app-window (кнопка в таскбаре).
+    // Ставим TOOLWINDOW сразу, до первого show — чтобы кнопки в таскбаре не было.
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+        win_native::set_toolwindow_style_early(hwnd);
+    }
     // Системный акцент + режим Windows в глобал Theme — один раз на старте.
     apply_system_theme(&flyout);
     // Язык интерфейса (L10n.ru) из config.language — один раз на старте.
@@ -1946,6 +1952,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
                     if g.is_none() {
                         let m = TrayMenu::new().expect("TrayMenu::new failed");
+                        // Ранний toolwindow-патч меню (до первого show) — нет кнопки в таскбаре.
+                        #[cfg(target_os = "windows")]
+                        if let Some(mhwnd) = win_native::find_menu_hwnd() {
+                            win_native::set_toolwindow_style_early(mhwnd);
+                        }
                         let hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
                             let mw = m.as_weak();
                             move || {

@@ -102,6 +102,47 @@ fn write_ico(path: &std::path::Path, sizes: &[u32]) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// Найти rc.exe (Windows SDK resource compiler). winresource спавнит его по имени,
+/// поэтому если он не в PATH — кладём его каталог в PATH вручную.
+fn find_rc() -> Option<std::path::PathBuf> {
+    // 1) Уже в PATH.
+    if let Ok(p) = std::env::var("PATH") {
+        for d in p.split(';') {
+            if d.is_empty() {
+                continue;
+            }
+            let cand = std::path::Path::new(d).join("rc.exe");
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    // 2) Windows Kits (самый свежий version каталог, x64).
+    let kits = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(kits) {
+        let mut vers: Vec<std::path::PathBuf> =
+            entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        vers.sort();
+        for v in vers.iter().rev() {
+            let cand = v.join("x64").join("rc.exe");
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    // 3) Visual Studio SDK.
+    let vs = std::path::Path::new(r"C:\Program Files\Microsoft Visual Studio");
+    if let Ok(entries) = std::fs::read_dir(vs) {
+        for ed in entries.filter_map(|e| e.ok()) {
+            let sdkbin = ed.path().join(r"SDK\ScopeCppSDK\vc15\SDK\bin\rc.exe");
+            if sdkbin.exists() {
+                return Some(sdkbin);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     slint_build::compile("ui/settings.slint").unwrap();
 
@@ -118,6 +159,13 @@ fn main() {
             .set("InternalName", "LumaRust.EXE")
             .set("ProductName", "LumaRust")
             .set_version_info(winresource::VersionInfo::PRODUCTVERSION, 0x000F000000000000);
+        // winresource спавнит rc.exe по имени — если его нет в PATH, кладём каталог.
+        if let Some(rc) = find_rc() {
+            if let Some(dir) = rc.parent() {
+                let cur = std::env::var("PATH").unwrap_or_default();
+                std::env::set_var("PATH", format!("{};{}", dir.display(), cur));
+            }
+        }
         // На macOS cross-compile rc.exe может быть недоступен — не ломаем сборку.
         if let Err(e) = res.compile() {
             println!("cargo:warning=winresource compile failed: {e}");

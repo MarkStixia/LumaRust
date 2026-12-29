@@ -268,6 +268,19 @@ pub fn set_dark_mode(hwnd: HWND, dark: bool) {
     let _ = dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
 }
 
+/// Ранний toolwindow-патч (до первого show): ставим `WS_EX_TOOLWINDOW` и снимаем
+/// `WS_EX_APPWINDOW` без SW_HIDE/SW_SHOW. Вызывается сразу после создания HWND,
+/// чтобы окно никогда не было normal app-window → не появляется кнопка в таскбаре.
+pub fn set_toolwindow_style_early(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut style = ex & !(WS_EX_APPWINDOW.0);
+        style |= WS_EX_TOOLWINDOW.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+        tracing::debug!(exstyle = format!("0x{:X}", style), "toolwindow style applied early");
+    }
+}
+
 /// Flyout: toolwindow (не в Alt+Tab, не в таскбаре) + topmost. Снимаем
 /// `WS_EX_APPWINDOW`, ставим `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`. Если окно уже
 /// показано — SW_HIDE → смена стилей → SetWindowPos(SWP_FRAMECHANGED) → SW_SHOW,
