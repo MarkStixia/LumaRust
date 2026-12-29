@@ -620,6 +620,7 @@ unsafe extern "system" fn menu_wndproc(
 /// winit асинхронно сбрасывает их после show/focus — перебиваем непрерывно.
 pub fn subclass_settings_popup(hwnd: HWND) {
     unsafe {
+        tracing::info!("settings subclass applied hwnd={:?}", hwnd);
         let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             settings_wndproc;
         SETTINGS_SUBCLASS.with(|s| {
@@ -893,6 +894,7 @@ pub fn center_settings_position(hwnd: HWND) {
         let cy = work.top + (avail_h - h) / 2;
         // Двигаем только если окно реально не в целевой позиции (защита от рекурсии).
         if r.left != cx || r.top != cy {
+            tracing::info!("settings center move: from=({},{}) to=({},{})", r.left, r.top, cx, cy);
             SetWindowPos(hwnd, Some(HWND_TOP), cx, cy, w, h, SWP_NOACTIVATE);
         }
     }
