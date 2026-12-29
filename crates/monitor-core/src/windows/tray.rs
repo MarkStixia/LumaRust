@@ -96,32 +96,119 @@ fn fill_tip(dst: &mut [u16; 128], text: &str) {
     dst[text.encode_utf16().count().min(dst.len() - 1)] = 0;
 }
 
-/// Создать кастомную 32×32 tray-иконку (янтарный градиент с alpha) через
-/// CreateIconIndirect + CreateDIBSection. При сбое — фолбэк на IDI_APPLICATION.
-unsafe fn create_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+/// Тема таскбара: `SystemUsesLightTheme` (0 = тёмный таскбар, 1 = светлый).
+/// По умолчанию dark (false), если реестр недоступен.
+unsafe fn taskbar_is_light() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_VALUE_TYPE,
+    };
+    const PERSONALIZE_KEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let wide: Vec<u16> = PERSONALIZE_KEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut key = HKEY::default();
+    let err = RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        PCWSTR(wide.as_ptr()),
+        None,
+        KEY_READ,
+        &mut key,
+    );
+    if err.0 != 0 {
+        return false;
+    }
+    let name: Vec<u16> = "SystemUsesLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut val = 0u32;
+    let mut size = 4u32;
+    let mut vtype = REG_VALUE_TYPE(0);
+    let err = RegQueryValueExW(
+        key,
+        PCWSTR(name.as_ptr()),
+        None,
+        Some(&mut vtype),
+        Some(&mut val as *mut u32 as *mut u8),
+        Some(&mut size),
+    );
+    let _ = RegCloseKey(key);
+    err.0 == 0 && val == 1
+}
+
+/// Плоская иконка-солнце (Twinkle Tray style): полая окружность (кольцо) + 8
+/// лучей. 4× supersampling для гладких краёв. Цвет — контраст таскбару:
+/// тёмный таскбар -> белый (#FFFFFF), светлый -> тёмный (#1B1B1B).
+/// CreateIconIndirect + CreateDIBSection; при сбое — фолбэк на IDI_APPLICATION.
+/// Публичная: используется и для WM_SETICON окна Settings (заголовок/alt-tab).
+pub unsafe fn create_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, RGBQUAD,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
     const SIZE: i32 = 32;
+    const SS: i32 = 4; // supersampling
 
-    // 32-bit BGRA, top-down (biHeight < 0), alpha-премиль.
+    // Цвет иконки по теме таскбара (premultiplied BGRA ниже).
+    let light = taskbar_is_light();
+    let (cr, cg, cb) = if light {
+        (0x1B, 0x1B, 0x1B)
+    } else {
+        (0xFF, 0xFF, 0xFF)
+    };
+
+    // Геометрия солнца в 32-пространстве (центр 16,16).
+    let c = 16.0f32;
+    let ring_inner = 5.5f32; // полая окружность: внутренний радиус
+    let ring_outer = 7.5f32; // внешний радиус (толщина кольца = 2)
+    let ray_inner = 9.0f32; // луч: начало сегмента
+    let ray_outer = 13.5f32; // луч: конец сегмента
+    let ray_half = 1.0f32; // полуширина луча
+    let angles = [0.0f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
+
+    // 32-bit BGRA, top-down (biHeight < 0), alpha-premultiplied.
     let mut pixels = vec![0u8; (SIZE as usize) * (SIZE as usize) * 4];
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt() / 22.0;
-            let t = dist.clamp(0.0, 1.0);
-            // Янтарный центр -> тёмно-оранжевый край (accent LumaRust).
-            let r = (255.0 * (1.0 - t) + 150.0 * t) as u8;
-            let g = (200.0 * (1.0 - t) + 70.0 * t) as u8;
-            let b = (60.0 * (1.0 - t) + 20.0 * t) as u8;
+            let mut coverage = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let dx = px - c;
+                    let dy = py - c;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    // Полая окружность (кольцо).
+                    let mut inside = dist >= ring_inner && dist <= ring_outer;
+                    if !inside {
+                        // 8 лучей: проекция вдоль направления + перпендикулярная дистанция.
+                        for &a in &angles {
+                            let rad = a.to_radians();
+                            let (cos, sin) = (rad.cos(), rad.sin());
+                            let proj = dx * cos + dy * sin;
+                            let perp = (-dx * sin + dy * cos).abs();
+                            if proj >= ray_inner && proj <= ray_outer && perp <= ray_half {
+                                inside = true;
+                                break;
+                            }
+                        }
+                    }
+                    if inside {
+                        coverage += 1;
+                    }
+                }
+            }
+            let alpha = coverage * 255 / (SS * SS) as u32;
+            let a = alpha as f32 / 255.0;
             let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx] = b;
-            pixels[idx + 1] = g;
-            pixels[idx + 2] = r;
-            pixels[idx + 3] = 255;
+            pixels[idx] = (cb as f32 * a) as u8; // B (premultiplied)
+            pixels[idx + 1] = (cg as f32 * a) as u8; // G
+            pixels[idx + 2] = (cr as f32 * a) as u8; // R
+            pixels[idx + 3] = alpha as u8;
         }
     }
 

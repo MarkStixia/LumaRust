@@ -42,6 +42,8 @@ windows = { version = "0.101", features = [
 
 [build-dependencies]
 slint-build = "1"
+image = { version = "0.24", default-features = false, features = ["png"] }
+winresource = "0.1"
 
 [dev-dependencies]
 image = { version = "0.24", default-features = false, features = ["png"] }

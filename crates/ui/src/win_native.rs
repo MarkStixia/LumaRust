@@ -438,6 +438,32 @@ pub fn show_menu_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
     }
 }
 
+/// Установить иконку-солнце на окно (WM_SETICON: ICON_SMALL + ICON_BIG).
+/// Используется для Settings (заголовок/alt-tab). Цвет контрастен теме таскбара.
+pub fn set_window_sun_icon(hwnd: HWND) {
+    unsafe {
+        let hicon = monitor_core::windows::tray::create_app_icon();
+        if hicon.is_invalid() {
+            return;
+        }
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETICON};
+        // wParam: 0 = ICON_SMALL, 1 = ICON_BIG.
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(0)),
+            Some(LPARAM(hicon.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(1)),
+            Some(LPARAM(hicon.0 as isize)),
+        );
+    }
+}
+
 /// Центрировать окно Settings на work area монитора с курсором + перевести в
 /// foreground (SW_RESTORE + HWND_TOP + SetForegroundWindow). Вызывается при
 /// открытии Settings, чтобы окно появлялось в центре экрана пользователя.

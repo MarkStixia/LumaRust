@@ -26,4 +26,5 @@ windows = { version = "0.101", features = [
     "Win32_System_Wmi",
     "Win32_System_LibraryLoader",
     "Win32_UI_ColorSystem",
+    "Win32_System_Registry",
 ] }

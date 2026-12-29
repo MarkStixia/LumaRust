@@ -811,6 +811,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
                 let mica = win_native::apply_settings_backdrop(hwnd, dark);
                 s.set_mica(mica);
+                win_native::set_window_sun_icon(hwnd);
             }
             // --- Тема (System/Dark/Light): палитра + config + DWM dark mode ---
             s.on_theme_pref_changed({
@@ -1165,6 +1166,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 s.set_mica(mica);
                 // Блок 4: центрировать на work area монитора с курсором + в foreground.
                 win_native::focus_and_center_settings(hwnd);
+                win_native::set_window_sun_icon(hwnd);
             }
         }
     });
@@ -1588,6 +1590,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             let mica = win_native::apply_settings_backdrop(hwnd, dark);
                             s.set_mica(mica);
                             win_native::focus_and_center_settings(hwnd);
+                            win_native::set_window_sun_icon(hwnd);
                         }
                     }
                 });
