@@ -562,6 +562,13 @@ fn status_reset_done(lang: &str) -> String {
         "Software dimming reset".to_owned()
     }
 }
+fn status_night_no_subzero(lang: &str) -> String {
+    if language_is_russian(lang) {
+        "Включите Sub-Zero в настройках монитора".to_owned()
+    } else {
+        "Enable Sub-Zero in Settings → Monitors".to_owned()
+    }
+}
 
 /// Логическая высота Flyout по числу видимых мониторов. Окно подстраивается
 /// под контент: header(36) + outer_padding(16) + list_padding(12) +
@@ -1260,6 +1267,37 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             .upgrade()
             .map(|f| f.get_night_active())
             .unwrap_or(false);
+        // Edge case: включение Sub-Zero, но ни у одного монитора он не включён ->
+        // подсказка, состояние не меняем (откатываем night-active, который Slint
+        // уже переключил до вызова колбэка).
+        let has_subzero = items_night
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|it| it.sub_zero);
+        if night && !has_subzero {
+            let lang = cfg_night
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .language
+                .clone();
+            if let Some(f) = flyout_night.upgrade() {
+                f.set_night_active(false); // откат переключения
+                f.set_status_text(status_night_no_subzero(&lang).into());
+            }
+            // Авто-очистка подсказки через 3 секунды.
+            let fw_clear = flyout_night.clone();
+            let handle_clear = handle_night.clone();
+            handle_clear.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(f) = fw_clear.upgrade() {
+                        f.set_status_text("".into());
+                    }
+                });
+            });
+            return;
+        }
         cfg_night.lock().unwrap_or_else(|p| p.into_inner()).sub_zero = night;
         save_cfg(&cfg_night);
         #[cfg(target_os = "windows")]
