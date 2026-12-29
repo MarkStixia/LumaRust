@@ -264,6 +264,12 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
         if ddcci_paths.iter().any(|p| p == &d.device_path) {
             continue;
         }
+        // Дедуп по viewGdiDeviceName: ddcci-id использует szDevice (`\\.\DISPLAY1`),
+        // а SDR device_path — DisplayConfig-путь (`\\?\DISPLAY#SKG32C5#...`). Это
+        // тот же физический дисплей; не дублируем, если уже покрыт DDC/CI.
+        if !d.gdi_device_name.is_empty() && ddcci_paths.iter().any(|p| p == &d.gdi_device_name) {
+            continue;
+        }
         // get_sdr_white_level отвечает только на HDR-панелях; SDR-мониторы отсеиваются.
         let level = match unsafe { display::get_sdr_white_level(&d) } {
             Ok(l) => l,
@@ -362,11 +368,14 @@ fn list_monitors_with_overlay(
         if wmi_covers(&sz_device, &wmi_list) {
             continue;
         }
-        // Покрыт SDR white level?
-        if result
-            .iter()
-            .any(|m| m.id.0 == format!("sdr|{}", sz_device))
-        {
+        // Покрыт SDR white level? SDR-id использует DisplayConfig device_path
+        // (`\\?\DISPLAY#...`), а не szDevice — матчим через gdi_device_name.
+        if displays.iter().any(|d| {
+            (d.gdi_device_name == sz_device || d.device_path == sz_device)
+                && result
+                    .iter()
+                    .any(|m| m.id.0 == format!("sdr|{}", d.device_path))
+        }) {
             continue;
         }
         // DDC/CI по описанию (DisplayConfig не ответил): сверяем с физическим описанием.
