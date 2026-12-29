@@ -6,8 +6,8 @@ use std::sync::Once;
 use windows::core::BSTR;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CLSCTX_ALL, COINIT_MULTITHREADED,
+    EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_UI1};
 use windows::Win32::System::Wmi::{
@@ -21,12 +21,21 @@ static COM_SECURITY: Once = Once::new();
 /// RAII-гарант инициализации COM на потоке `spawn_blocking`.
 ///
 /// Потоки tokio — «сырые» OS-потоки без COM-апартамента, поэтому перед WMI-вызовами
-/// нужен `CoInitializeEx(COINIT_MULTITHREADED)`. `CoUninitialize` вызывается только
-/// если инициализацию выполнили сами (`S_OK`/`S_FALSE`); при `RPC_E_CHANGED_MODE`
-/// поток уже в другой модели (STA) — COM доступен, своей инициализации нет.
-struct ComGuard {
-    owns_apartment: bool,
-}
+/// нужен `CoInitializeEx(COINIT_MULTITHREADED)`.
+///
+/// ВАЖНО: `CoUninitialize` здесь НАМЕРЕННО не вызывается. `windows::core::Error`
+/// при конвертации failed HRESULT захватывает через `GetErrorInfo` сырой указатель
+/// на `IErrorInfo` текущего потока; этот указатель валиден до следующего COM-вызова
+/// на потоке либо до `CoUninitialize`. Если вызвать `CoUninitialize` (дроп гарда при
+/// раннем `?`-return), апартмент разрушается, `IErrorInfo` освобождается, и поздний
+/// `%e`-формат ошибки выше по стеку (`Error::message` → `ComPtr::cast(QueryInterface)`)
+/// dereference'ит висящий указатель → access violation (0xC0000005).
+///
+/// MTA-апартмент, оставленный инициализированным, живёт до конца OS-потока; потоки
+/// tokio blocking-pool долговечны и переиспользуются, а повторный `CoInitializeEx`
+/// на них вернёт `S_FALSE`/`RPC_E_CHANGED_MODE` (owns=false), так что утечка
+/// ограничена размером пула потоков — приемлемо для приложения управления яркостью.
+struct ComGuard;
 
 impl ComGuard {
     fn new() -> windows::core::Result<Self> {
@@ -55,24 +64,14 @@ impl ComGuard {
         });
 
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        tracing::info!(hr = %hr.0, "wmi step: CoInitializeEx done");
+        // S_OK/S_FALSE — апартмент наш (но не снимаем: см. комментарий к ComGuard);
+        // RPC_E_CHANGED_MODE — поток уже в STA, COM доступен, своей инициализации нет.
         let owns = hr == S_OK || hr == S_FALSE;
         if !owns && hr != RPC_E_CHANGED_MODE {
             return Err(windows::core::Error::from_hresult(hr));
         }
-        Ok(Self {
-            owns_apartment: owns,
-        })
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.owns_apartment {
-            unsafe {
-                CoUninitialize();
-            }
-        }
+        debug_assert!(owns || hr == RPC_E_CHANGED_MODE);
+        Ok(ComGuard)
     }
 }
 
@@ -84,9 +83,7 @@ pub struct WmiMonitor {
 }
 
 unsafe fn connect() -> windows::core::Result<IWbemServices> {
-    tracing::info!("wmi step: CoCreateInstance(WbemLocator)");
     let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)?;
-    tracing::info!("wmi step: ConnectServer(ROOT\\WMI)");
     locator.ConnectServer(
         &BSTR::from("ROOT\\WMI"),
         &BSTR::from(""),
@@ -102,7 +99,6 @@ unsafe fn connect() -> windows::core::Result<IWbemServices> {
 pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor>> {
     let _com = ComGuard::new()?;
     let services = connect()?;
-    tracing::info!("wmi step: ExecQuery(WmiMonitorBrightness)");
     let set = services.ExecQuery(
         &BSTR::from("WQL"),
         &BSTR::from("SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness"),
@@ -111,12 +107,10 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
     )?;
     let mut out = Vec::new();
     let mut objs: [Option<IWbemClassObject>; 1] = [None];
-    let mut iter = 0u32;
     loop {
         let mut fetched: u32 = 0;
         // ltimeout = -1 (ожидать бесконечно); fetched определяет конец выборки.
         let _hr = set.Next(-1, &mut objs, &mut fetched);
-        tracing::info!(iter, fetched, "wmi step: Next done");
         if fetched == 0 {
             break;
         }
@@ -124,9 +118,7 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
 
         let mut inst_var = VARIANT::default();
         obj.Get(&BSTR::from("InstanceName"), 0, &mut inst_var, None, None)?;
-        tracing::info!("wmi step: Get(InstanceName) done, converting");
         let instance_name = variant_to_string(&inst_var);
-        tracing::info!(name = %instance_name, "wmi step: InstanceName converted");
 
         let mut cur_var = VARIANT::default();
         obj.Get(
@@ -136,8 +128,6 @@ pub unsafe fn enumerate_wmi_brightness() -> windows::core::Result<Vec<WmiMonitor
             None,
             None,
         )?;
-        tracing::info!("wmi step: Get(CurrentBrightness) done");
-        iter += 1;
 
         out.push(WmiMonitor {
             instance_name,
