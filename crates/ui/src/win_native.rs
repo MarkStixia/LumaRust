@@ -464,6 +464,15 @@ pub fn set_window_sun_icon(hwnd: HWND) {
     }
 }
 
+/// Позиция курсора в физических пикселях (для позиционирования меню у курсора).
+pub fn cursor_pos() -> (i32, i32) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
 /// Центрировать окно Settings на work area монитора с курсором + перевести в
 /// foreground (SW_RESTORE + HWND_TOP + SetForegroundWindow). Вызывается при
 /// открытии Settings, чтобы окно появлялось в центре экрана пользователя.
