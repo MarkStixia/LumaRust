@@ -22,7 +22,10 @@ pub const CONTRAST_VCP: u8 = 0x12;
 /// Максимум физических мониторов в буфере (ограничение Before allocation).
 const MAX_PHYSICAL: usize = 16;
 /// Число попыток DDC/CI-вызова с паузой 50 мс (транзиентные I²C-ошибки).
-const DDC_RETRIES: u32 = 3;
+const DDC_RETRIES: u32 = 5;
+/// Пауза между ретраями DDC/CI-зонда (мс): даёт плавающему I2C-линку
+/// восстановиться между попытками (монитор с медленным MCCS-контроллером).
+const DDC_RETRY_DELAY_MS: u64 = 100;
 
 /// RAII-массив физических мониторов одного `HMONITOR`.
 ///
@@ -51,22 +54,37 @@ impl PhysicalMonitors {
         Ok(Self { inner: buf })
     }
 
-    /// `acquire` с ретраями: DDC/CI-ответы часто транзиентны (монитор занят, кабель).
-    /// Три попытки с паузой ~50 мс.
+    /// `acquire` с ретраями: DDC/CI-ответы часто транзиентны (монитор занят,
+    /// кабель, плавающий I2C). Пустой список — когда
+    /// `GetNumberOfPhysicalMonitorsFromHMONITOR` временно возвращает 0, потому
+    /// что DDC/CI-линк ещё не поднялся — тоже транзиентное состояние и
+    /// ретраится. Без этого один неудачный момент зонда роняет монитор, который
+    /// напрямую поддерживает DDC/CI (напр. AQ32H3), намертво в `[SW]`-оверлей.
     pub unsafe fn acquire_with_retry(hmonitor: HMONITOR) -> windows::core::Result<Self> {
-        let mut last = None;
+        let mut last_err = None;
         for attempt in 0..DDC_RETRIES {
             match Self::acquire(hmonitor) {
-                Ok(p) => return Ok(p),
-                Err(e) => {
-                    last = Some(e);
+                Ok(p) if !p.is_empty() => return Ok(p),
+                Ok(_) => {
+                    // Пустой список: DDC/CI-линк временно молчит — ретраим с паузой.
                     if attempt + 1 < DDC_RETRIES {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        std::thread::sleep(std::time::Duration::from_millis(DDC_RETRY_DELAY_MS));
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < DDC_RETRIES {
+                        std::thread::sleep(std::time::Duration::from_millis(DDC_RETRY_DELAY_MS));
                     }
                 }
             }
         }
-        Err(last.unwrap_or_else(|| win32_error(31)))
+        match last_err {
+            Some(e) => Err(e),
+            // Все попытки дали пустой список — отдаём пустой (не Err), чтобы
+            // enumerate корректно ушёл в [SW]-фолбэк.
+            None => Ok(Self { inner: Vec::new() }),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -266,7 +284,8 @@ pub unsafe fn set_brightness_by_device(
     }
 }
 
-/// `get_vcp` с ретраями: три попытки с паузой ~50 мс (DDC/CI often транзиентен).
+/// `get_vcp` с ретраями: пять попыток с паузой (DDC/CI often транзиентен,
+/// а I2C-линк монитора с медленным MCCS может восстанавливаться не сразу).
 unsafe fn get_vcp_with_retry(handle: HANDLE, code: u8) -> windows::core::Result<(u32, u32)> {
     let mut last = None;
     for attempt in 0..DDC_RETRIES {
@@ -275,7 +294,7 @@ unsafe fn get_vcp_with_retry(handle: HANDLE, code: u8) -> windows::core::Result<
             Err(e) => {
                 last = Some(e);
                 if attempt + 1 < DDC_RETRIES {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(std::time::Duration::from_millis(DDC_RETRY_DELAY_MS));
                 }
             }
         }
