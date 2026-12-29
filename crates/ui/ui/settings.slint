@@ -218,6 +218,10 @@ export component Flyout inherits Window {
     // DWM backdrop (Mica/Acrylic) — фон остаётся solid, чтобы исключить чёрный
     // квадрат при сбое прозрачности окна (см. Блок 2).
     in-out property <bool> mica: true;
+    // Логическая высота окна: Rust пересчитывает по числу видимых мониторов
+    // (normal/sub-zero) и выставляет при старте, после rescan и переключении
+    // Hide/Sub-Zero. Окно не растягивается на фикс. 380px с пустотой снизу.
+    in-out property <float> dyn-height: 380.0;
 
     callback link-toggled;
     callback rescan-clicked;
@@ -231,7 +235,7 @@ export component Flyout inherits Window {
 
     title: "LumaRust";
     width: 360px;
-    height: 380px;
+    height: root.dyn-height * 1px;
     no-frame: true;
     // Solid фон на самом Window: renderer-software рисует в непрозрачный HWND,
     // скругление и рамку рисует Windows 11 через DWM (apply_flyout_dwm).
@@ -324,7 +328,12 @@ export component Flyout inherits Window {
             vertical-stretch: 1;
             VerticalLayout {
                 width: 100%;
-                spacing: 2px;
+                // alignment:start + явный spacing — строкиpacking у верхнего края
+                // без огромных пустых промежутков между мониторами.
+                alignment: start;
+                spacing: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
                 if root.monitor-model.length == 0:
                     Rectangle {
                         height: 120px;

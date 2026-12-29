@@ -463,6 +463,23 @@ fn theme_from_pref(pref: &str) -> i32 {
     }
 }
 
+/// Логическая высота Flyout по числу видимых мониторов. Окно подстраивается
+/// под контент (header 40 + padding 20 + footer 44 + normal*56 + sub-zero*72
+/// + (rows-1)*8 spacing), clamp 160..440; +32 если виден status-toast.
+/// Держим в Rust, т.к. Slint-выражения не умеют агрегировать модель.
+fn flyout_logical_height(items: &[MonitorItem], status_visible: bool) -> f32 {
+    let visible: Vec<&MonitorItem> = items.iter().filter(|i| !i.hidden).collect();
+    let normal = visible.iter().filter(|i| !i.sub_zero).count() as f32;
+    let subzero = visible.iter().filter(|i| i.sub_zero).count() as f32;
+    let rows = visible.len() as i32;
+    let mut h =
+        40.0 + 20.0 + 44.0 + normal * 56.0 + subzero * 72.0 + (rows - 1).max(0) as f32 * 8.0;
+    if status_visible {
+        h += 32.0;
+    }
+    h.clamp(160.0, 440.0)
+}
+
 fn save_cfg(cfg: &Arc<Mutex<Config>>) {
     let guard = cfg.lock().unwrap_or_else(|p| p.into_inner());
     if let Err(e) = config::save(&guard) {
@@ -566,12 +583,36 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let items_for_refresh = items.clone();
     let shared_for_refresh = shared_model.clone();
+    let flyout_height_weak = flyout.as_weak();
     let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let items_clone = items_for_refresh
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        shared_for_refresh.0.set_vec(items_clone);
+        shared_for_refresh.0.set_vec(items_clone.clone());
+        // Динамическая высота Flyout: окно подстраивается под число видимых
+        // мониторов, без пустоты на фикс. 380px. refresh() дёргается при старте,
+        // rescan и переключении Hide/Sub-Zero — высота всегда актуальна.
+        if let Some(f) = flyout_height_weak.upgrade() {
+            let status_visible = !f.get_status_text().as_str().is_empty();
+            let h = flyout_logical_height(&items_clone, status_visible);
+            f.set_dyn_height(h);
+            // Если Flyout видим — пересчитать позицию у панели задач под новую
+            // высоту (иначе окно «висит» выше таскбара после сжатия).
+            #[cfg(target_os = "windows")]
+            {
+                let win = f.window();
+                if win.is_visible() {
+                    if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                        let scale = win.scale_factor();
+                        let phys_w = (360.0 * scale) as i32;
+                        let phys_h = (h * scale) as i32;
+                        let (x, y) = win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
+                        win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
+                    }
+                }
+            }
+        }
     });
 
     // Привязать модель к flyout один раз; Settings привяжет свою модель в фабрике.
