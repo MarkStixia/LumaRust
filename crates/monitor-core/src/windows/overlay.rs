@@ -87,6 +87,9 @@ struct OverlayWin {
 struct Runtime {
     overlays: HashMap<MonitorId, OverlayWin>,
     cmd_rx: mpsc::Receiver<OverlayCmd>,
+    /// HINSTANCE модуля как isize (сырое значение): HINSTANCE не Send, а Runtime
+    /// лежит в статическом Mutex. Кастуется обратно в HINSTANCE в ensure_overlay.
+    hinstance: isize,
 }
 
 // Один выделенный поток на процесс => глобальное состояние допустимо.
@@ -223,6 +226,68 @@ unsafe fn overlay_hwnd(id: &MonitorId) -> Option<HWND> {
     with_runtime(|rt| rt.overlays.get(id).map(|w| w.hwnd.0))
 }
 
+/// Ленивое создание HWND оверлея для монитора `id` (`overlay|\\.\DISPLAYn`).
+/// Если оверлей уже есть — вернуть его HWND; иначе найти HMONITOR по szDevice,
+/// создать окно (видимое, alpha 0), вставить в карту и вернуть. None — монитор не найден.
+/// Экономит RAM: HWND создаётся только для реально затемняемых мониторов.
+unsafe fn ensure_overlay(id: &MonitorId) -> Option<HWND> {
+    if let Some(hwnd) = overlay_hwnd(id) {
+        return Some(hwnd);
+    }
+    let device = id.0.strip_prefix("overlay|")?;
+    let hinstance_raw = with_runtime(|rt| rt.hinstance);
+    // SAFETY: hinstance — хендл модуля exe, сохранённый при инициализации потока.
+    let hinstance = windows::Win32::Foundation::HINSTANCE(hinstance_raw as *mut std::ffi::c_void);
+    let handles = super::display::enumerate_monitor_handles();
+    for hmonitor in handles {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: GetMonitorInfoW заполняет MONITORINFOEXW (monitorInfo + szDevice).
+        if GetMonitorInfoW(hmonitor, std::ptr::addr_of_mut!(mi.monitorInfo).cast()).0 == 0 {
+            continue;
+        }
+        let dev = super::wide_to_string(&mi.szDevice);
+        if dev != device {
+            continue;
+        }
+        let r = mi.monitorInfo.rcMonitor;
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            &BSTR::from(CLASS_NAME),
+            &BSTR::from(CLASS_NAME),
+            WS_POPUP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        );
+        let Ok(hwnd) = hwnd else { continue };
+        // Исключить оверлей из захвата экрана; при unsupported — warn и продолжаем.
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            tracing::warn!(%e, %device, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unsupported");
+        }
+        // Создать видимым с alpha 0 (невидим); вызывающий выставит нужную alpha.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        with_runtime(|rt| {
+            rt.overlays.insert(
+                id.clone(),
+                OverlayWin {
+                    hwnd: SyncHwnd(hwnd),
+                    rect: r,
+                },
+            );
+        });
+        return Some(hwnd);
+    }
+    tracing::warn!(%device, "ensure_overlay: монитор не найден");
+    None
+}
+
 /// Главный цикл выделенного потока: регистрация класса, скрытое message-window,
 /// оверлеи для всех мониторов, message loop, очистка.
 unsafe fn run_overlay_thread(cmd_rx: mpsc::Receiver<OverlayCmd>, hwnd_tx: mpsc::Sender<isize>) {
@@ -282,10 +347,8 @@ unsafe fn run_overlay_thread(cmd_rx: mpsc::Receiver<OverlayCmd>, hwnd_tx: mpsc::
     let _ = RUNTIME.set(Mutex::new(Runtime {
         overlays: HashMap::new(),
         cmd_rx,
+        hinstance: hinstance.0 as isize,
     }));
-
-    // Создать оверлей для каждого монитора (изначально скрыт, alpha 0).
-    create_overlays(hinstance);
 
     let _ = hwnd_tx.send(hidden.0 as isize);
 
@@ -365,35 +428,44 @@ unsafe fn apply_command(cmd: OverlayCmd) {
         OverlayCmd::SetBrightness { id, brightness } => {
             // Жёсткий кламп: alpha никогда не уходит в 255 (полная чернота) — максимум 217.
             let alpha = alpha_for_brightness(brightness).min(MAX_ALPHA);
-            if let Some(hwnd) = overlay_hwnd(&id) {
-                // Оверлей всегда создан видимым (alpha 0 = невидим). Затемнение —
-                // исключительно смена alpha на уже видимом окне: ни ShowWindow,
-                // ни HideWindow, ни SetWindowPos/InvalidateRect. Это убирает чёрное
-                // мерцание при движении ползунка и при первом показе.
-                tracing::info!(
-                    monitor = %id,
-                    brightness,
-                    alpha,
-                    "overlay alpha step (без ShowWindow/Hide)"
-                );
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            if alpha > 0 {
+                // Ленивое создание HWND: оверлей появляется только при реальном затемнении.
+                if let Some(hwnd) = ensure_overlay(&id) {
+                    tracing::info!(
+                        monitor = %id,
+                        brightness,
+                        alpha,
+                        "overlay alpha step (lazy create)"
+                    );
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+            } else if let Some(hwnd) = overlay_hwnd(&id) {
+                // alpha 0: скрыть оверлей (окно остаётся в карте, но невидимо).
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
         OverlayCmd::SetAlpha { id, alpha } => {
-            if let Some(hwnd) = overlay_hwnd(&id) {
-                let alpha = alpha.min(MAX_ALPHA);
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let alpha = alpha.min(MAX_ALPHA);
+            if alpha > 0 {
+                if let Some(hwnd) = ensure_overlay(&id) {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+            } else if let Some(hwnd) = overlay_hwnd(&id) {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
         OverlayCmd::Show { id } => {
-            if let Some(hwnd) = overlay_hwnd(&id) {
+            if let Some(hwnd) = ensure_overlay(&id) {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
         OverlayCmd::Hide { id } => {
             if let Some(hwnd) = overlay_hwnd(&id) {
-                // Скрыть = обнулить alpha (окно остаётся видимым, но прозрачным).
+                // Скрыть = обнулить alpha + SW_HIDE.
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
         OverlayCmd::Recompute => recompute_all(),
@@ -406,71 +478,10 @@ unsafe fn apply_command(cmd: OverlayCmd) {
 unsafe fn reset_overlays() {
     let hwnds: Vec<HWND> = with_runtime(|rt| rt.overlays.values().map(|w| w.hwnd.0).collect());
     for hwnd in hwnds {
-        // Аварийный сброс: alpha 0 (окно прозрачно). ShowWindow не нужен —
-        // оверлеи всегда создаются видимыми.
+        // Аварийный сброс: alpha 0 + SW_HIDE (окно остаётся в карте, но невидимо).
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
-}
-
-/// Создать оверлейные окна для всех мониторов (по HMONITOR -> rcMonitor + szDevice).
-/// CreateWindowExW синхронно шлёт WM_CREATE в overlay_wndproc, поэтому RUNTIME-lock
-/// НЕ удерживается во время создания окон; вставка в карту — одной краткой блокировкой.
-unsafe fn create_overlays(hinstance: windows::Win32::Foundation::HINSTANCE) {
-    let handles = super::display::enumerate_monitor_handles();
-    let mut created: Vec<(MonitorId, OverlayWin)> = Vec::new();
-    for hmonitor in handles {
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: GetMonitorInfoW заполняет MONITORINFOEXW (monitorInfo + szDevice).
-        // BOOL: 0 = сбой, пропускаем монитор.
-        if GetMonitorInfoW(hmonitor, std::ptr::addr_of_mut!(mi.monitorInfo).cast()).0 == 0 {
-            continue;
-        }
-        let device = super::wide_to_string(&mi.szDevice);
-        let id = overlay_id(&device);
-        let r = mi.monitorInfo.rcMonitor;
-
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            &BSTR::from(CLASS_NAME),
-            &BSTR::from(CLASS_NAME),
-            WS_POPUP,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        );
-        if let Ok(hwnd) = hwnd {
-            // Исключить оверлей из захвата экрана; при unsupported — warn и продолжаем.
-            if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-                tracing::warn!(%e, %device, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unsupported");
-            }
-            // Оверлей создаётся сразу ВИДИМЫМ с alpha 0 — полностью прозрачным
-            // (невидим, яркость 100%). Дальнейшее затемнение — только смена alpha
-            // через SetLayeredWindowAttributes на уже видимом окне, без ShowWindow/
-            // HideWindow/SetWindowPos. Это исключает чёрную вспышку: ранее ShowWindow
-            // на скрытом layered-окне давал кадр при дефолтной alpha 255 (чистая
-            // чёрная кисть) до применения новой alpha.
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            created.push((
-                id,
-                OverlayWin {
-                    hwnd: SyncHwnd(hwnd),
-                    rect: r,
-                },
-            ));
-        }
-    }
-    with_runtime(|rt| {
-        for (id, win) in created {
-            rt.overlays.insert(id, win);
-        }
-    });
 }
 
 /// Пересчитать rect всех оверлеев под текущую конфигурация дисплеев (WM_DISPLAYCHANGE).

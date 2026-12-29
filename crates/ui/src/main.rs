@@ -438,6 +438,19 @@ fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &C
     }
 }
 
+/// Обёртка для разделения Slint-окон (Flyout/Settings не Sync из-за Cell внутри)
+/// между потоками. Реальный доступ к окнам — только из event loop; Arc/Mutex
+/// здесь лишь разделяют хендл, поэтому unsafe Send+Sync sound.
+struct SendSync<T>(T);
+unsafe impl<T> Send for SendSync<T> {}
+unsafe impl<T> Sync for SendSync<T> {}
+impl<T> std::ops::Deref for SendSync<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// System/Dark → тёмная палитра (0), Light → светлая (1). System на Windows = dark.
 fn theme_from_pref(pref: &str) -> i32 {
     if pref == "Light" {
@@ -519,6 +532,10 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // GUI-процесс: один worker + минимум blocking-потоков — экономия RAM (стеки
+        // потоков). Блокирующие вызовы (DDC/CI, WMI) всё равно уходят в spawn_blocking.
+        .worker_threads(1)
+        .max_blocking_threads(2)
         .build()?;
     let handle = rt.handle().clone();
 
@@ -535,8 +552,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     }
 
     let flyout = Flyout::new()?;
-    let settings = Settings::new()?;
-    tracing::info!("slint windows created");
+    tracing::info!("slint flyout window created");
 
     let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -555,12 +571,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         shared_for_refresh.0.set_vec(items_clone);
     });
 
-    // Привязать модель к окнам один раз; дальше изменения идут через shared_model.
-    {
-        let model = shared_model.0.clone();
-        flyout.set_monitor_model(ModelRc::from(model.clone()));
-        settings.set_monitor_model(ModelRc::from(model));
-    }
+    // Привязать модель к flyout один раз; Settings привяжет свою модель в фабрике.
+    flyout.set_monitor_model(ModelRc::from(shared_model.0.clone()));
 
     // Изменения из CLI/hotkey/трея → обновление UI внутри event loop Slint.
     let refresh_for_notify = refresh.clone();
@@ -600,187 +612,360 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             .iter()
             .any(|it| it.brightness < 0.0);
         flyout.set_any_night(any_night);
-        settings.set_theme(theme);
-        settings.set_autostart(c.autostart);
-        settings.set_link_default(c.link_default);
-        settings.set_theme_pref(c.theme.clone().into());
-        settings.set_hotkey_increase(c.hotkeys.increase.clone().into());
-        settings.set_hotkey_decrease(c.hotkeys.decrease.clone().into());
-        settings.set_hotkey_reset(c.hotkeys.reset.clone().into());
     }
     refresh();
 
-    // --- Открытие/закрытие Settings ---
-    let settings_open = settings.as_weak();
+    // --- Ленивое окно Settings ---
+    // Создаётся при первом открытии (шестерёнка / пункт меню трея), уничтожается при
+    // закрытии — не держит Slint-буфер и HWND в трее (экономия resident set).
+    #[cfg(target_os = "windows")]
+    let hotkeys_ctrl: Arc<Mutex<Option<monitor_core::windows::hotkeys::HotkeyController>>> =
+        Arc::new(Mutex::new(None));
+    #[cfg(target_os = "windows")]
+    let hotkeys_ctrl_cb = hotkeys_ctrl.clone();
+
+    let settings_slot: Arc<SendSync<Mutex<Option<Settings>>>> =
+        Arc::new(SendSync(Mutex::new(None)));
+    // Flyout в слоте: Weak<Flyout> не Sync, а фабрика должна быть Send+Sync (её
+    // дёргает трей-поток). SendSync обходит требование Sync для Slint-окон.
+    let flyout_weak_cell: Arc<SendSync<Mutex<Option<slint::Weak<Flyout>>>>> =
+        Arc::new(SendSync(Mutex::new(Some(flyout.as_weak()))));
+
+    // Фабрика Settings: создаёт окно, привязывает модель + конфигурацию + все колбэки.
+    // Вызывается лениво из event loop (on_open_settings / пункт меню трея).
+    let make_settings: Arc<dyn Fn() -> Settings + Send + Sync> = {
+        let items = items.clone();
+        let cfg = cfg.clone();
+        let shared_model = shared_model.clone();
+        let refresh = refresh.clone();
+        let flyout_weak_cell = flyout_weak_cell.clone();
+        let settings_slot = settings_slot.clone();
+        #[cfg(target_os = "windows")]
+        let concrete_backend = concrete_backend.clone();
+        #[cfg(target_os = "windows")]
+        let hotkeys_ctrl_cb = hotkeys_ctrl_cb.clone();
+        Arc::new(move || {
+            let s = Settings::new().expect("Settings::new failed");
+            s.set_monitor_model(ModelRc::from(shared_model.0.clone()));
+            {
+                let c = cfg_lock(&cfg);
+                let theme = theme_from_pref(&c.theme);
+                s.set_theme(theme);
+                s.set_autostart(c.autostart);
+                s.set_link_default(c.link_default);
+                s.set_theme_pref(c.theme.clone().into());
+                s.set_hotkey_increase(c.hotkeys.increase.clone().into());
+                s.set_hotkey_decrease(c.hotkeys.decrease.clone().into());
+                s.set_hotkey_reset(c.hotkeys.reset.clone().into());
+            }
+            // Win11 backdrop для Settings (применяется сразу после создания HWND).
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
+                let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                s.set_mica(mica);
+            }
+            // --- Тема (System/Dark/Light): палитра + config + DWM dark mode ---
+            s.on_theme_pref_changed({
+                let cfg = cfg.clone();
+                let flyout_weak_cell = flyout_weak_cell.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let pref = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_theme_pref().to_string())
+                        .unwrap_or_else(|| "System".to_string());
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).theme = pref.clone();
+                    save_cfg(&cfg);
+                    let theme = theme_from_pref(&pref);
+                    if let Some(f) = flyout_weak_cell
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .and_then(|w| w.upgrade())
+                    {
+                        f.set_theme(theme);
+                    }
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        s.set_theme(theme);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let dark = theme == 0;
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                            win_native::set_dark_mode(hwnd, dark);
+                        }
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                            win_native::set_dark_mode(hwnd, dark);
+                        }
+                    }
+                }
+            });
+
+            // --- Autostart: config + HKCU\...\Run ---
+            s.on_autostart_changed({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let autostart = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_autostart())
+                        .unwrap_or(false);
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).autostart = autostart;
+                    save_cfg(&cfg);
+                    #[cfg(target_os = "windows")]
+                    if let Err(e) = win_native::set_autostart(autostart) {
+                        tracing::warn!(error = %e, "autostart registry write failed");
+                    }
+                    tracing::info!("autostart: {autostart}");
+                }
+            });
+
+            // --- Link displays by default ---
+            s.on_link_default_changed({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                move || {
+                    let link = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|s| s.get_link_default())
+                        .unwrap_or(false);
+                    cfg.lock().unwrap_or_else(|p| p.into_inner()).link_default = link;
+                    save_cfg(&cfg);
+                    tracing::info!("link displays by default: {link}");
+                }
+            });
+
+            // --- Вкладка Monitors: hide / sub-zero / software mode / имя ---
+            s.on_monitor_hidden_toggled({
+                let items = items.clone();
+                let refresh = refresh.clone();
+                let cfg = cfg.clone();
+                move |id, hidden| {
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .hidden = hidden;
+                    save_cfg(&cfg);
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.hidden = hidden;
+                        }
+                    }
+                    refresh();
+                    tracing::info!("monitor {id} hidden: {hidden}");
+                }
+            });
+
+            s.on_monitor_subzero_toggled({
+                let items = items.clone();
+                let refresh = refresh.clone();
+                let cfg = cfg.clone();
+                move |id, sub| {
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .sub_zero = Some(sub);
+                    save_cfg(&cfg);
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.sub_zero = sub;
+                        }
+                    }
+                    refresh();
+                    tracing::info!("monitor {id} sub-zero: {sub}");
+                }
+            });
+
+            s.on_monitor_mode_changed({
+                let cfg = cfg.clone();
+                #[cfg(target_os = "windows")]
+                let concrete_backend = concrete_backend.clone();
+                move |id, mode| {
+                    let gamma = mode == "Gamma LUT";
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .gamma_ramp = gamma;
+                    save_cfg(&cfg);
+                    #[cfg(target_os = "windows")]
+                    if let Some(wb) = concrete_backend.as_ref() {
+                        wb.set_gamma_device(&id, gamma);
+                    }
+                    tracing::info!("software mode for {id}: {mode}");
+                }
+            });
+
+            s.on_monitor_name_changed({
+                let items = items.clone();
+                let refresh = refresh.clone();
+                let cfg = cfg.clone();
+                move |id, name| {
+                    cfg.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .monitors
+                        .entry(id.to_string())
+                        .or_default()
+                        .name = Some(name.to_string());
+                    save_cfg(&cfg);
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.name = name.clone().into();
+                        }
+                    }
+                    refresh();
+                    tracing::info!("monitor {id} renamed: {name}");
+                }
+            });
+
+            // --- Hotkey'и: живая перерегистрация через HotkeyController ---
+            s.on_hotkey_captured({
+                let cfg = cfg.clone();
+                let settings_slot = settings_slot.clone();
+                #[cfg(target_os = "windows")]
+                let hotkeys_ctrl_cb = hotkeys_ctrl_cb.clone();
+                move |slot, raw, mods| {
+                    let raw_str = raw.to_string();
+                    let mods_str = mods.to_string();
+                    // Escape (или пустой символ) — отмена перехвата.
+                    if raw_str == "\u{1b}" || raw_str.is_empty() {
+                        return;
+                    }
+                    // Стрелки приходят как X11-коды F700..F703.
+                    let key_name: String = match raw_str.as_str() {
+                        "\u{F700}" => "Up".to_string(),
+                        "\u{F701}" => "Down".to_string(),
+                        "\u{F702}" => "Left".to_string(),
+                        "\u{F703}" => "Right".to_string(),
+                        other => other.to_uppercase(),
+                    };
+                    let combo_str = format!("{mods_str}{key_name}");
+                    {
+                        let mut c = cfg.lock().unwrap_or_else(|p| p.into_inner());
+                        match slot.as_str() {
+                            "increase" => c.hotkeys.increase = combo_str.clone(),
+                            "decrease" => c.hotkeys.decrease = combo_str.clone(),
+                            "reset" => c.hotkeys.reset = combo_str.clone(),
+                            _ => {}
+                        }
+                    }
+                    save_cfg(&cfg);
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        match slot.as_str() {
+                            "increase" => s.set_hotkey_increase(combo_str.clone().into()),
+                            "decrease" => s.set_hotkey_decrease(combo_str.clone().into()),
+                            "reset" => s.set_hotkey_reset(combo_str.clone().into()),
+                            _ => {}
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let (inc, dec, rst) = {
+                            let c = cfg.lock().unwrap_or_else(|p| p.into_inner());
+                            (
+                                c.hotkeys.increase.clone(),
+                                c.hotkeys.decrease.clone(),
+                                c.hotkeys.reset.clone(),
+                            )
+                        };
+                        if let Some(ctrl) = hotkeys_ctrl_cb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                        {
+                            ctrl.reconfigure(&inc, &dec, &rst);
+                        }
+                    }
+                    tracing::info!("hotkey {slot} -> {combo_str}");
+                }
+            });
+
+            // --- Закрытие Settings: скрыть + уничтожить окно (освободить память) ---
+            s.on_close_settings({
+                let settings_slot = settings_slot.clone();
+                move || {
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        let _ = s.hide();
+                    }
+                    // Отложенное уничтожение: не дропать окно внутри его же колбэка.
+                    let _ = slint::invoke_from_event_loop({
+                        let settings_slot = settings_slot.clone();
+                        move || {
+                            let mut g = settings_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            *g = None;
+                            drop(g);
+                            #[cfg(target_os = "windows")]
+                            win_native::trim_working_set();
+                        }
+                    });
+                }
+            });
+
+            // Закрытие окна (крестик / Alt+F4): скрыть + отложенное уничтожение.
+            s.window().on_close_requested({
+                let settings_slot = settings_slot.clone();
+                move || {
+                    if let Some(s) = settings_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        let _ = s.window().hide();
+                    }
+                    let _ = slint::invoke_from_event_loop({
+                        let settings_slot = settings_slot.clone();
+                        move || {
+                            let mut g = settings_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            *g = None;
+                            drop(g);
+                            #[cfg(target_os = "windows")]
+                            win_native::trim_working_set();
+                        }
+                    });
+                    slint::CloseRequestResponse::HideWindow
+                }
+            });
+
+            s
+        })
+    };
+
+    // --- Открытие Settings: ленивое создание + показать ---
+    let settings_slot_open = settings_slot.clone();
+    let make_settings_open = make_settings.clone();
     flyout.on_open_settings(move || {
-        if let Some(s) = settings_open.upgrade() {
+        let mut slot = settings_slot_open.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(make_settings_open());
+        }
+        if let Some(s) = slot.as_ref() {
+            tracing::info!("settings opened (lazy)");
             let _ = s.show();
         }
-    });
-    let settings_close = settings.as_weak();
-    settings.on_close_settings(move || {
-        if let Some(s) = settings_close.upgrade() {
-            let _ = s.hide();
-        }
-    });
-
-    // --- Тема (System/Dark/Light): палитра + config + DWM dark mode ---
-    let flyout_weak = flyout.as_weak();
-    let settings_weak = settings.as_weak();
-    let cfg_theme = cfg.clone();
-    settings.on_theme_pref_changed(move || {
-        let pref = settings_weak
-            .upgrade()
-            .map(|s| s.get_theme_pref().to_string())
-            .unwrap_or_else(|| "System".to_string());
-        cfg_theme.lock().unwrap_or_else(|p| p.into_inner()).theme = pref.clone();
-        save_cfg(&cfg_theme);
-        let theme = theme_from_pref(&pref);
-        if let Some(f) = flyout_weak.upgrade() {
-            f.set_theme(theme);
-        }
-        if let Some(s) = settings_weak.upgrade() {
-            s.set_theme(theme);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let dark = theme == 0;
-            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
-                win_native::set_dark_mode(hwnd, dark);
-            }
-            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
-                win_native::set_dark_mode(hwnd, dark);
-            }
-        }
-    });
-
-    // --- Autostart: config + HKCU\...\Run ---
-    let settings_weak = settings.as_weak();
-    let cfg_auto = cfg.clone();
-    settings.on_autostart_changed(move || {
-        let autostart = settings_weak
-            .upgrade()
-            .map(|s| s.get_autostart())
-            .unwrap_or(false);
-        cfg_auto.lock().unwrap_or_else(|p| p.into_inner()).autostart = autostart;
-        save_cfg(&cfg_auto);
-        #[cfg(target_os = "windows")]
-        if let Err(e) = win_native::set_autostart(autostart) {
-            tracing::warn!(error = %e, "autostart registry write failed");
-        }
-        tracing::info!("autostart: {autostart}");
-    });
-
-    // --- Link displays by default ---
-    let settings_weak = settings.as_weak();
-    let cfg_link = cfg.clone();
-    settings.on_link_default_changed(move || {
-        let link = settings_weak
-            .upgrade()
-            .map(|s| s.get_link_default())
-            .unwrap_or(false);
-        cfg_link
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .link_default = link;
-        save_cfg(&cfg_link);
-        tracing::info!("link displays by default: {link}");
-    });
-
-    // --- Вкладка Monitors: hide / sub-zero / software mode / имя ---
-    let items_mon = items.clone();
-    let refresh_mon = refresh.clone();
-    let cfg_mon = cfg.clone();
-    settings.on_monitor_hidden_toggled(move |id, hidden| {
-        cfg_mon
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .monitors
-            .entry(id.to_string())
-            .or_default()
-            .hidden = hidden;
-        save_cfg(&cfg_mon);
-        for it in items_mon
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
-        {
-            if it.id.as_str() == id.as_str() {
-                it.hidden = hidden;
-            }
-        }
-        refresh_mon();
-        tracing::info!("monitor {id} hidden: {hidden}");
-    });
-
-    let items_sub = items.clone();
-    let refresh_sub = refresh.clone();
-    let cfg_sub = cfg.clone();
-    settings.on_monitor_subzero_toggled(move |id, sub| {
-        cfg_sub
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .monitors
-            .entry(id.to_string())
-            .or_default()
-            .sub_zero = Some(sub);
-        save_cfg(&cfg_sub);
-        for it in items_sub
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
-        {
-            if it.id.as_str() == id.as_str() {
-                it.sub_zero = sub;
-            }
-        }
-        refresh_sub();
-        tracing::info!("monitor {id} sub-zero: {sub}");
-    });
-
-    #[cfg(target_os = "windows")]
-    let windows_backend_for_mode = concrete_backend.clone();
-    let cfg_mode = cfg.clone();
-    settings.on_monitor_mode_changed(move |id, mode| {
-        let gamma = mode == "Gamma LUT";
-        cfg_mode
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .monitors
-            .entry(id.to_string())
-            .or_default()
-            .gamma_ramp = gamma;
-        save_cfg(&cfg_mode);
-        #[cfg(target_os = "windows")]
-        if let Some(wb) = windows_backend_for_mode.as_ref() {
-            wb.set_gamma_device(&id, gamma);
-        }
-        tracing::info!("software mode for {id}: {mode}");
-    });
-
-    let items_name = items.clone();
-    let refresh_name = refresh.clone();
-    let cfg_name = cfg.clone();
-    settings.on_monitor_name_changed(move |id, name| {
-        cfg_name
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .monitors
-            .entry(id.to_string())
-            .or_default()
-            .name = Some(name.to_string());
-        save_cfg(&cfg_name);
-        for it in items_name
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
-        {
-            if it.id.as_str() == id.as_str() {
-                it.name = name.clone().into();
-            }
-        }
-        refresh_name();
-        tracing::info!("monitor {id} renamed: {name}");
     });
 
     // --- Шапка: link / rescan ---
@@ -964,69 +1149,6 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         });
     });
 
-    // --- Hotkey'и: живая перерегистрация через HotkeyController ---
-    #[cfg(target_os = "windows")]
-    let hotkeys_ctrl: Arc<Mutex<Option<monitor_core::windows::hotkeys::HotkeyController>>> =
-        Arc::new(Mutex::new(None));
-    #[cfg(target_os = "windows")]
-    let hotkeys_ctrl_cb = hotkeys_ctrl.clone();
-    let settings_weak_hk = settings.as_weak();
-    let cfg_hk = cfg.clone();
-    settings.on_hotkey_captured(move |slot, raw, mods| {
-        let raw_str = raw.to_string();
-        let mods_str = mods.to_string();
-        // Escape (или пустой символ) — отмена перехвата.
-        if raw_str == "\u{1b}" || raw_str.is_empty() {
-            return;
-        }
-        // Стрелки приходят как X11-коды F700..F703 (см. i-slint-common key_codes.rs).
-        let key_name: String = match raw_str.as_str() {
-            "\u{F700}" => "Up".to_string(),
-            "\u{F701}" => "Down".to_string(),
-            "\u{F702}" => "Left".to_string(),
-            "\u{F703}" => "Right".to_string(),
-            other => other.to_uppercase(),
-        };
-        let combo_str = format!("{mods_str}{key_name}");
-        {
-            let mut c = cfg_hk.lock().unwrap_or_else(|p| p.into_inner());
-            match slot.as_str() {
-                "increase" => c.hotkeys.increase = combo_str.clone(),
-                "decrease" => c.hotkeys.decrease = combo_str.clone(),
-                "reset" => c.hotkeys.reset = combo_str.clone(),
-                _ => {}
-            }
-        }
-        save_cfg(&cfg_hk);
-        if let Some(s) = settings_weak_hk.upgrade() {
-            match slot.as_str() {
-                "increase" => s.set_hotkey_increase(combo_str.clone().into()),
-                "decrease" => s.set_hotkey_decrease(combo_str.clone().into()),
-                "reset" => s.set_hotkey_reset(combo_str.clone().into()),
-                _ => {}
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let (inc, dec, rst) = {
-                let c = cfg_lock(&cfg_hk);
-                (
-                    c.hotkeys.increase.clone(),
-                    c.hotkeys.decrease.clone(),
-                    c.hotkeys.reset.clone(),
-                )
-            };
-            if let Some(ctrl) = hotkeys_ctrl_cb
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-            {
-                ctrl.reconfigure(&inc, &dec, &rst);
-            }
-        }
-        tracing::info!("hotkey {slot} -> {combo_str}");
-    });
-
     // --- Windows: DWM backdrop, toolwindow flyout, autostart, трей + hotkey'и ---
     #[cfg(target_os = "windows")]
     {
@@ -1050,11 +1172,6 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 }
             });
             win_native::subclass_hide_on_focus_loss(hwnd, on_hide);
-        }
-        let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
-        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
-            let mica = win_native::apply_settings_backdrop(hwnd, dark);
-            settings.set_mica(mica);
         }
         if cfg_lock(&cfg).autostart {
             if let Err(e) = win_native::set_autostart(true) {
@@ -1112,13 +1229,19 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
             let _ = slint::quit_event_loop();
         });
-        // Пункт меню Settings: показать окно настроек.
+        // Пункт меню Settings: ленивое создание + показать окно настроек.
         let on_settings: Arc<dyn Fn() + Send + Sync> = Arc::new({
-            let settings_weak = settings.as_weak();
+            let settings_slot = settings_slot.clone();
+            let make_settings = make_settings.clone();
             move || {
-                let sw = settings_weak.clone();
+                let slot = settings_slot.clone();
+                let mk = make_settings.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(s) = sw.upgrade() {
+                    let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.is_none() {
+                        *g = Some(mk());
+                    }
+                    if let Some(s) = g.as_ref() {
                         tracing::info!("tray menu: show settings");
                         let _ = s.window().show();
                     }
@@ -1189,12 +1312,6 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         flyout.window().on_close_requested(move || {
             tracing::info!("flyout close requested -> hide");
             let _ = fw.upgrade().map(|f| f.window().hide());
-            slint::CloseRequestResponse::HideWindow
-        });
-        let sw = settings.as_weak();
-        settings.window().on_close_requested(move || {
-            tracing::info!("settings close requested -> hide");
-            let _ = sw.upgrade().map(|s| s.window().hide());
             slint::CloseRequestResponse::HideWindow
         });
     }

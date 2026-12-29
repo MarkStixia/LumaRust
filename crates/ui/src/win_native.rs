@@ -17,11 +17,14 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Memory::{
+    SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -39,12 +42,13 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "LumaRust";
 
 /// Subclass-контекст flyout'а: оригинальный wndproc + колбэк автоскрытия
-/// + момент последнего скрытия (cooldown против дёрганья при показе).
+/// + момент последнего ПОКАЗА (cooldown против мгновенного скрытия при открытии).
 struct SubclassCtx {
     orig: isize,
     on_hide: Arc<dyn Fn() + Send + Sync>,
-    /// Метка времени последнего скрытия (мс от Unix-epoch) для cooldown 350 мс.
-    last_hide_ms: std::cell::Cell<u128>,
+    /// Метка времени последнего показа flyout (мс от Unix-epoch). Cooldown 350 мс
+    /// считает от показа: не скрывать flyout сразу после открытия (фокус-перехваты).
+    last_show_ms: std::cell::Cell<u128>,
 }
 
 /// Cooldown автоскрытия по потере фокуса: не скрывать flyout сразу после показа
@@ -237,6 +241,7 @@ pub fn flyout_position_near_taskbar(hwnd: HWND, phys_w: i32, phys_h: i32) -> (i3
 
 /// Показать flyout: позиционировать через SetWindowPos (физические координаты
 /// и размер, без SWP_NOSIZE), поставить в foreground, залогировать показ.
+/// Отметить момент показа в subclass-контексте (cooldown автоскрытия).
 pub fn show_flyout_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
     unsafe {
         let _ = SetWindowPos(
@@ -249,7 +254,29 @@ pub fn show_flyout_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) 
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = SetForegroundWindow(hwnd);
+        SUBCLASS.with(|s| {
+            if let Some(c) = s.borrow_mut().as_mut() {
+                c.last_show_ms.set(now_ms());
+            }
+        });
         tracing::info!(x, y, phys_w, phys_h, "flyout_show: positioned + shown");
+    }
+}
+
+/// Освободить physical RAM: вытеснить рабочий набор процесса в file page. Вызывается
+/// после скрытия Flyout и закрытия Settings, чтобы процесс в трее не держал
+/// resident set (оверлеи/Slint-буферы выгружаются из working set).
+pub fn trim_working_set() {
+    unsafe {
+        // SIZE_T = usize; (MAX, MAX) = выгрузить всё, что можно, без жёсткого минимума.
+        // Флаги 0 — классический trim (аналог SetProcessWorkingSetSize(handle, -1, -1)).
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+        tracing::debug!("working set trimmed");
     }
 }
 
@@ -262,7 +289,7 @@ pub fn subclass_hide_on_focus_loss(hwnd: HWND, on_hide: Arc<dyn Fn() + Send + Sy
             *s.borrow_mut() = Some(SubclassCtx {
                 orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
                 on_hide,
-                last_hide_ms: std::cell::Cell::new(0),
+                last_show_ms: std::cell::Cell::new(0),
             });
         });
     }
@@ -286,13 +313,12 @@ unsafe extern "system" fn flyout_wndproc(
             SUBCLASS.with(|s| {
                 if let Some(c) = s.borrow().as_ref() {
                     let now = now_ms();
-                    // Cooldown: не скрывать сразу после показа (фокус-перехваты).
-                    if now.saturating_sub(c.last_hide_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
-                        c.last_hide_ms.set(now);
+                    // Cooldown от момента ПОКАЗА: не скрывать flyout сразу после открытия.
+                    if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
                         tracing::info!("focus_lost: hiding flyout");
                         (c.on_hide)();
                     } else {
-                        tracing::info!("focus_lost: within 350ms cooldown, ignoring");
+                        tracing::info!("focus_lost: within 350ms cooldown after show, ignoring");
                     }
                 }
             });
@@ -303,8 +329,7 @@ unsafe extern "system" fn flyout_wndproc(
                 SUBCLASS.with(|s| {
                     if let Some(c) = s.borrow().as_ref() {
                         let now = now_ms();
-                        if now.saturating_sub(c.last_hide_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
-                            c.last_hide_ms.set(now);
+                        if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
                             tracing::info!("focus_lost (app deactivate): hiding flyout");
                             (c.on_hide)();
                         }
