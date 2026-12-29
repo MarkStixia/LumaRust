@@ -345,13 +345,28 @@ fn run_cli_direct(req: Request) -> anyhow::Result<()> {
 fn attach_parent_console() {
     use windows::Win32::Foundation::GENERIC_WRITE;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_WRITE, FILE_TYPE_CHAR,
+        FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_REMOTE, OPEN_EXISTING,
     };
     use windows::Win32::System::Console::{
-        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
     };
-    // SAFETY: AttachConsole/CreateFileW/SetStdHandle — стандартные console-вызовы.
+    // SAFETY: AttachConsole/CreateFileW/SetStdHandle/GetFileType — стандартные console-вызовы.
     unsafe {
+        // Если stdio уже валиден (перенаправление в файл/пайп, например
+        // `lumarust.exe --list > out.txt` или запуск через ssh) — не трогаем его:
+        // AttachConsole+CONOUT$ затёр бы перенаправление, и вывод ушёл бы
+        // в screen buffer консоли, став невидимым для получателя.
+        let out_handle = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default();
+        let file_type = GetFileType(out_handle);
+        if file_type == FILE_TYPE_DISK
+            || file_type == FILE_TYPE_PIPE
+            || file_type == FILE_TYPE_CHAR
+            || file_type == FILE_TYPE_REMOTE
+        {
+            return;
+        }
         // BOOL; false если у родителя нет консоли (запуск двойным кликом) — не ошибка.
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         // Переоткрыть stdout/stderr против присоединённой консоли: GUI-subsystem
