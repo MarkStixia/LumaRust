@@ -1269,17 +1269,22 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 if !SETTINGS_SUBCLASSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     win_native::subclass_settings_popup(hwnd);
                 }
-                // Отложенный многократный re-apply: winit асинхронно сбрасывает
-                // exstyle/position/icon после show() — перебиваем серией попыток.
-                let h2 = hwnd.0 as usize;
-                std::thread::spawn(move || {
-                    let h = windows::Win32::Foundation::HWND(h2 as *mut _);
-                    for ms in [100u64, 500, 1200] {
-                        std::thread::sleep(std::time::Duration::from_millis(ms));
-                        win_native::apply_settings_popup_full(h);
-                    }
-                });
             }
+            // Отложенный re-find HWND: сразу после show() заголовок Slint ещё не
+            // установлен → find_settings_hwnd может вернуть None. Пере-ищем с
+            // задержками и пере-применим popup-настройку.
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(|| {
+                for ms in [150u64, 600, 1500] {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    if let Some(hwnd) = win_native::find_settings_hwnd() {
+                        win_native::apply_settings_popup_full(hwnd);
+                        if !SETTINGS_SUBCLASSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            win_native::subclass_settings_popup(hwnd);
+                        }
+                    }
+                }
+            });
         }
     });
 
@@ -1911,15 +1916,21 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             if !SETTINGS_SUBCLASSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                                 win_native::subclass_settings_popup(hwnd);
                             }
-                            let h2 = hwnd.0 as usize;
-                            std::thread::spawn(move || {
-                                let h = windows::Win32::Foundation::HWND(h2 as *mut _);
-                                for ms in [100u64, 500, 1200] {
-                                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                                    win_native::apply_settings_popup_full(h);
-                                }
-                            });
                         }
+                        // Отложенный re-find HWND: сразу после show() заголовок Slint ещё
+                        // не установлен → find_settings_hwnd может вернуть None. Пере-ищем
+                        // с задержками (когда заголовок/SetWindowPos settled) и пере-применим.
+                        std::thread::spawn(|| {
+                            for ms in [150u64, 600, 1500] {
+                                std::thread::sleep(std::time::Duration::from_millis(ms));
+                                if let Some(hwnd) = win_native::find_settings_hwnd() {
+                                    win_native::apply_settings_popup_full(hwnd);
+                                    if !SETTINGS_SUBCLASSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                        win_native::subclass_settings_popup(hwnd);
+                                    }
+                                }
+                            }
+                        });
                     }
                 });
             }
