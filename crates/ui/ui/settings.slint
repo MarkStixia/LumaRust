@@ -1,8 +1,8 @@
 // LumaRust UI root — both windows live in this single compilation unit so that
 // slint::include_modules!() exposes Flyout and Settings together.
-// Mirrors lumarust.html / docs/ui-mockup.html exactly.
+// Вёрстка 1:1 с docs/ui-mockup.html: Layout вместо Box, явные padding/spacing.
 
-import { ComboBox, HorizontalBox, LineEdit, ScrollView, VerticalBox } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Palette } from "tokens.slint";
 import { MonitorRow } from "components/monitor_row.slint";
 import { ToggleSwitch } from "components/toggle_switch.slint";
@@ -16,11 +16,13 @@ export struct MonitorItem {
     // Бейдж типа подключения: "DDC" / "WMI" / "SDR" / "SW".
     type-badge: string,
     sub-zero: bool,
+    // Gamma LUT vs Overlay — для ComboBox "Dimming mode" на вкладке Monitors.
+    gamma-ramp: bool,
     hidden: bool,
     id: string,
 }
 
-// 32×32 icon button in the flyout header, with a hover tooltip bubble.
+// 28×28 icon button in the flyout header (vector Path icon), hover tooltip.
 component HeaderButton {
     in property <string> commands;
     in property <bool> filled: false;
@@ -56,11 +58,11 @@ component HeaderButton {
         }
     }
 
-    // hover tooltip, centered under the 32px button
+    // Тултип: right-aligned к кнопке (mockup header [data-tip]{right:0}).
     if touch-area.has-hover && root.tooltip != "":
         Rectangle {
-            x: (32px - 120px) / 2;
-            y: 36px;
+            x: parent.width - 120px;
+            y: 32px;
             width: 120px;
             height: 24px;
             border-radius: 4px;
@@ -79,15 +81,12 @@ component HeaderButton {
         }
 }
 
-// Footer pill button (radius 16) with an optional leading moon icon.
-// Компактная (horizontal-stretch: 0): между пилюлями в футере стоит stretch-спейсер.
-// Нейтральный surface-card + stroke; night-цвет (рамка + лунка) только когда
-// хотя бы один монитор реально в Sub-Zero (< 0%) — не при 100%.
+// Footer pill button (radius 14) with an optional leading moon icon.
+// При any-night — залит night-цветом, текст/лунка surface-window (mockup .pill.sel).
 component PillButton {
     in property <string> text;
     in property <bool> enabled: true;
     in property <bool> show-moon: false;
-    // Хотя бы один монитор в Sub-Zero (< 0%) — подсветка night-цветом.
     in property <bool> any-night: false;
     in property <int> theme: 0;
     callback clicked;
@@ -98,12 +97,13 @@ component PillButton {
 
     Rectangle {
         border-radius: 14px;
-        background: root.enabled && touch-area.has-hover ? palette.hover : palette.surface-card;
+        background: root.any-night
+            ? palette.night
+            : (root.enabled && touch-area.has-hover ? palette.hover : palette.surface-card);
         border-color: root.any-night ? palette.night : palette.stroke;
         border-width: 1px;
-        // Приглушение неактивной пилюли (Reset без активного программного затемнения).
         opacity: root.enabled ? 1 : 0.4;
-        HorizontalBox {
+        HorizontalLayout {
             spacing: 6px;
             height: 100%;
             padding-left: 12px;
@@ -117,11 +117,13 @@ component PillButton {
                     viewbox-width: 24;
                     viewbox-height: 24;
                     commands: "M21,12.79 A9,9 0 1,1 11.21,3 A7,7 0 0,0 21,12.79 Z";
-                    fill: root.any-night ? palette.night : palette.text-secondary;
+                    fill: root.any-night ? palette.surface-window : palette.text-secondary;
                 }
             Text {
                 text: root.text;
-                color: root.enabled ? palette.text-primary : palette.text-secondary;
+                color: root.any-night
+                    ? palette.surface-window
+                    : (root.enabled ? palette.text-primary : palette.text-secondary);
                 font-size: 13px;
                 vertical-alignment: center;
                 horizontal-alignment: center;
@@ -188,9 +190,10 @@ component Card {
         border-width: 1px;
         width: 100%;
 
-        VerticalBox {
+        VerticalLayout {
             width: 100%;
             padding: 12px;
+            spacing: 8px;
             @children
         }
     }
@@ -203,10 +206,11 @@ export component Flyout inherits Window {
     in-out property <bool> linked: false;
     in-out property <bool> night-active: false;
     in property <bool> reset-enabled: false;
-    // Хотя бы один монитор в Sub-Zero (< 0%) — подсвечивает лунку в футере.
+    // Хотя бы один монитор в Sub-Zero (< 0%) — подсвечивает пилюлю в футере.
     in property <bool> any-night: false;
     in-out property <string> status-text: "";
-    // DWM backdrop (Mica/Acrylic) активен — фон прозрачный, systems blur просвечивает.
+    // DWM backdrop (Mica/Acrylic) — фон остаётся solid, чтобы исключить чёрный
+    // квадрат при сбое прозрачности окна (см. Блок 2).
     in-out property <bool> mica: true;
 
     callback link-toggled;
@@ -220,9 +224,6 @@ export component Flyout inherits Window {
     palette := Palette { theme: root.theme; }
 
     title: "LumaRust";
-    // Фиксированные размеры: flyout не должен схлопываться в 0×0 до первой отрисовки.
-    // (Slint не позволяет width+min-width и height+min-height одновременно.)
-    // 380px: контент (3 монитора + футер) помещается, лишние мониторы — через ScrollView.
     width: 360px;
     height: 380px;
     no-frame: true;
@@ -230,152 +231,154 @@ export component Flyout inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        // Win11: при активном Acrylic-backdrop фон полупрозрачный — системное размытие
-        // просвечивает сквозь него; иначе — сплошной фон Palette. Скругление 8px даёт
-        // фирменные углы Windows 11 (дублирует DWMWCP_ROUND на уровне Slint, так что
-        // углы скруглены даже если DWM-backdrop не применился).
-        border-radius: 8px;
-        background: root.mica ? transparent : palette.surface-flyout;
+        // Solid фон + рамка + скругление 10px (Win11). Без прозрачного mica-фона
+        // — исключает чёрный квадрат при сбое DWM-backdrop.
+        border-radius: 10px;
+        background: palette.surface-flyout;
         border-color: palette.stroke;
-        border-width: root.mica ? 1px : 0px;
+        border-width: 1px;
 
-        VerticalBox {
-            // Растягиваем на всю высоту окна: тогда ScrollView (vertical-stretch: 1)
-            // сжимается под контент, а футер с пилюлями остаётся прижатым к низу
-            // и не выталкивается за нижний край flyout.
-            // Плотный padding/spacing: 3 монитора должны помещаться в 380px
-            // без вертикального скролла (скролл в Slint ломает горизонтальную
-            // раскладку строк — проценты уходят за правый край).
+        VerticalLayout {
             width: 100%;
             height: 100%;
             padding: 8px;
             spacing: 4px;
 
-            // === Header ===
-            HorizontalBox {
-                spacing: 8px;
+        // === Header: title (stretch) + vector icon buttons right ===
+        HorizontalLayout {
+            spacing: 8px;
+            padding-left: 8px;
+            padding-right: 4px;
+            Text {
+                text: "LumaRust";
+                font-size: 16px;
+                font-weight: 600;
+                color: palette.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            HeaderButton {
+                // two interlocking chain links
+                commands: "M2,8 A3.5,2.5 0 1,1 9,8 A3.5,2.5 0 1,1 2,8 M7,8 A3.5,2.5 0 1,1 14,8 A3.5,2.5 0 1,1 7,8";
+                tooltip: "Link all displays";
+                theme: root.theme;
+                active: root.linked;
+                clicked => {
+                    root.linked = !root.linked;
+                    root.link-toggled();
+                }
+            }
+            HeaderButton {
+                // refresh / rescan arrow
+                commands: "M8,3 A5,5 0 1,1 3.5,6 M3.5,2.5 L3.5,6.5 L7.5,6.5";
+                tooltip: "Rescan displays";
+                theme: root.theme;
+                clicked => { root.rescan-clicked(); }
+            }
+            HeaderButton {
+                // gear (circle + rays)
+                commands: "M8,4 A4,4 0 1,1 8,12 A4,4 0 1,1 8,4 M8,1 L8,3 M8,13 L8,15 M1,8 L3,8 M13,8 L15,8 M3.5,3.5 L5,5 M11,11 L12.5,12.5 M12.5,3.5 L11,5 M5,11 L3.5,12.5";
+                tooltip: "Settings";
+                theme: root.theme;
+                clicked => { root.open-settings(); }
+            }
+            HeaderButton {
+                // vector × (hide flyout)
+                commands: "M4,4 L12,12 M12,4 L4,12";
+                tooltip: "Hide";
+                theme: root.theme;
+                clicked => { root.hide-clicked(); }
+            }
+        }
+
+        // === inline status toast ===
+        if root.status-text != "":
+            Rectangle {
+                height: 28px;
+                border-radius: 4px;
+                background: palette.surface-card;
+                border-color: palette.stroke;
+                border-width: 1px;
                 Text {
-                    text: "LumaRust";
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: palette.text-primary;
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: 100%;
+                    text: root.status-text;
+                    color: palette.text-secondary;
+                    font-size: 12px;
                     vertical-alignment: center;
-                }
-                Rectangle { horizontal-stretch: 1; }
-
-                HeaderButton {
-                    // two interlocking chain links
-                    commands: "M2,8 A3.5,2.5 0 1,1 9,8 A3.5,2.5 0 1,1 2,8 M7,8 A3.5,2.5 0 1,1 14,8 A3.5,2.5 0 1,1 7,8";
-                    tooltip: "Link all displays";
-                    theme: root.theme;
-                    active: root.linked;
-                    clicked => {
-                        root.linked = !root.linked;
-                        root.link-toggled();
-                    }
-                }
-                HeaderButton {
-                    // refresh / rescan arrow
-                    commands: "M8,3 A5,5 0 1,1 3.5,6 M3.5,2.5 L3.5,6.5 L7.5,6.5";
-                    tooltip: "Rescan displays";
-                    theme: root.theme;
-                    clicked => { root.rescan-clicked(); }
-                }
-                HeaderButton {
-                    // gear (circle + rays)
-                    commands: "M8,4 A4,4 0 1,1 8,12 A4,4 0 1,1 8,4 M8,1 L8,3 M8,13 L8,15 M1,8 L3,8 M13,8 L15,8 M3.5,3.5 L5,5 M11,11 L12.5,12.5 M12.5,3.5 L11,5 M5,11 L3.5,12.5";
-                    tooltip: "Settings";
-                    theme: root.theme;
-                    clicked => { root.open-settings(); }
-                }
-                HeaderButton {
-                    // vector × (hide flyout)
-                    commands: "M4,4 L12,12 M12,4 L4,12";
-                    tooltip: "Hide";
-                    theme: root.theme;
-                    clicked => { root.hide-clicked(); }
+                    overflow: elide;
                 }
             }
 
-            // === inline status toast ===
-            if root.status-text != "":
-                Rectangle {
-                    height: 28px;
-                    border-radius: 4px;
-                    background: palette.surface-card;
-                    border-color: palette.stroke;
-                    border-width: 1px;
-                    Text {
-                        x: 8px;
-                        width: parent.width - 16px;
-                        height: 100%;
-                        text: root.status-text;
-                        color: palette.text-secondary;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-
-            // === monitor list ===
-            ScrollView {
-                vertical-stretch: 1;
-                VerticalBox {
-                    // Явная ширина вьюпорта: строки растягиваются на всю ширину,
-                    // а не на «естественную» preferred-ширину имени — иначе при
-                    // вертикальном скролле проценты уходят за правый край.
-                    width: 100%;
-                    spacing: 2px;
-                    if root.monitor-model.length == 0:
-                        Rectangle {
-                            height: 120px;
-                            Text {
-                                width: 100%;
-                                height: 100%;
-                                text: "No displays detected";
-                                color: palette.text-secondary;
-                                font-size: 14px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    for item in root.monitor-model:
-                        MonitorRow {
+        // === monitor list: скрытые мониторы не рендерятся ===
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: 100%;
+                spacing: 2px;
+                if root.monitor-model.length == 0:
+                    Rectangle {
+                        height: 120px;
+                        Text {
                             width: 100%;
-                            name: item.name;
-                            brightness: item.brightness;
-                            brightness-text: item.brightness-text;
-                            is-software: item.is-software;
-                            sub-zero: item.sub-zero;
-                            theme: root.theme;
-                            brightness-changed(v) => {
-                                root.brightness-changed(item.id, v);
-                            }
+                            height: 100%;
+                            text: "No displays detected";
+                            color: palette.text-secondary;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                         }
-                }
-            }
-
-            // === footer pills ===
-            HorizontalBox {
-                spacing: 8px;
-                PillButton {
-                    text: "Night / Sub-Zero";
-                    show-moon: true;
-                    any-night: root.any-night;
-                    theme: root.theme;
-                    clicked => {
-                        root.night-active = !root.night-active;
-                        root.night-toggled();
                     }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                PillButton {
-                    text: "Reset";
-                    enabled: root.reset-enabled;
-                    theme: root.theme;
-                    clicked => { root.reset-clicked(); }
+                for item in root.monitor-model:
+                    MonitorRow {
+                        width: 100%;
+                        // Скрытые мониторы не рендерятся в flyout (visible=false
+                        // не занимает места в VerticalLayout).
+                        visible: !item.hidden;
+                        name: item.name;
+                        brightness: item.brightness;
+                        brightness-text: item.brightness-text;
+                        is-software: item.is-software;
+                        sub-zero: item.sub-zero;
+                        theme: root.theme;
+                        brightness-changed(v) => {
+                            root.brightness-changed(item.id, v);
+                        }
+                    }
+            }
+        }
+
+        // === footer: border-top + Night/Sub-Zero (left) + Reset (right) ===
+        Rectangle {
+            height: 1px;
+            background: palette.stroke;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 4px;
+            PillButton {
+                text: "Night / Sub-Zero";
+                show-moon: true;
+                any-night: root.any-night;
+                theme: root.theme;
+                clicked => {
+                    root.night-active = !root.night-active;
+                    root.night-toggled();
                 }
             }
+            Rectangle { horizontal-stretch: 1; }
+            PillButton {
+                text: "Reset";
+                enabled: root.reset-enabled;
+                theme: root.theme;
+                clicked => { root.reset-clicked(); }
+            }
+        }
         }
     }
 }
@@ -387,7 +390,6 @@ component HotkeyCard {
     in property <string> combo;
     in property <int> theme: 0;
     // raw — символ клавиши (event.text), mods — префикс модификаторов "Ctrl+Alt+".
-    // Маппинг стрелок/Escape в человекочитаемые имена делает Rust.
     callback captured(string, string);
 
     palette := Palette { theme: root.theme; }
@@ -408,9 +410,9 @@ component HotkeyCard {
 
     Card {
         theme: root.theme;
-        HorizontalBox {
+        HorizontalLayout {
             spacing: 8px;
-            VerticalBox {
+            VerticalLayout {
                 vertical-stretch: 1;
                 spacing: 2px;
                 Text {
@@ -483,15 +485,44 @@ export component Settings inherits Window {
         height: 100%;
         background: root.mica ? transparent : palette.surface-window;
 
-        HorizontalLayout {
+        VerticalLayout {
             width: 100%;
             height: 100%;
+            spacing: 0;
 
-            // left nav (136px)
-            VerticalBox {
-                width: 136px;
-                padding: 8px;
+            // === Title bar: заголовок + ✕ (close-settings) ===
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 4px;
+                padding-top: 4px;
+                padding-bottom: 4px;
                 spacing: 4px;
+                Text {
+                    text: "LumaRust — Settings";
+                    font-size: 12px;
+                    color: palette.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                HeaderButton {
+                    commands: "M4,4 L12,12 M12,4 L4,12";
+                    tooltip: "Close";
+                    theme: root.theme;
+                    clicked => { root.close-settings(); }
+                }
+            }
+
+            // === Body: nav (136px) + main (stretch) ===
+            HorizontalLayout {
+                width: 100%;
+                vertical-stretch: 1;
+                spacing: 0;
+
+                // left nav
+                VerticalLayout {
+                    width: 136px;
+                    padding: 8px;
+                    spacing: 4px;
                     NavButton {
                         text: "General";
                         selected: root.tab == 0;
@@ -510,40 +541,40 @@ export component Settings inherits Window {
                         theme: root.theme;
                         clicked => { root.tab = 2; }
                     }
-            }
+                }
 
-            // main content
-            ScrollView {
-                horizontal-stretch: 1;
-                vertical-stretch: 1;
-                VerticalBox {
-                    width: parent.visible-width;
-                    alignment: start;
-                    padding-top: 12px;
-                    padding-right: 16px;
-                    padding-bottom: 16px;
-                    padding-left: 8px;
-                    spacing: 8px;
+                // main content
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        width: parent.visible-width;
+                        alignment: start;
+                        padding-top: 12px;
+                        padding-right: 16px;
+                        padding-bottom: 16px;
+                        padding-left: 8px;
+                        spacing: 8px;
 
-                    Text {
-                        text: root.tab == 0 ? "General" : (root.tab == 1 ? "Monitors" : "Hotkeys");
-                        font-size: 20px;
-                        font-weight: 600;
-                        color: palette.text-primary;
-                    }
+                        Text {
+                            text: root.tab == 0 ? "General" : (root.tab == 1 ? "Monitors" : "Hotkeys");
+                            font-size: 20px;
+                            font-weight: 600;
+                            color: palette.text-primary;
+                        }
 
                         // --- General tab ---
                         if root.tab == 0:
-                            VerticalBox {
+                            VerticalLayout {
                                 spacing: 12px;
 
                                 Card {
                                     theme: root.theme;
-                                    HorizontalBox {
+                                    HorizontalLayout {
                                         spacing: 8px;
-                                        VerticalBox {
+                                        VerticalLayout {
                                             // Текстовая колонка забирает всё свободное место,
-                                            // чтобы ToggleSwitch не вылезал за边框 карточки.
+                                            // чтобы ToggleSwitch не вылезал за край карточки.
                                             horizontal-stretch: 1;
                                             vertical-stretch: 1;
                                             spacing: 2px;
@@ -561,7 +592,7 @@ export component Settings inherits Window {
                                         }
                                         ToggleSwitch {
                                             horizontal-stretch: 0;
-                                            checked: root.autostart;
+                                            checked <=> root.autostart;
                                             theme: root.theme;
                                             toggled => { root.autostart-changed(); }
                                         }
@@ -569,9 +600,9 @@ export component Settings inherits Window {
                                 }
                                 Card {
                                     theme: root.theme;
-                                    HorizontalBox {
+                                    HorizontalLayout {
                                         spacing: 8px;
-                                        VerticalBox {
+                                        VerticalLayout {
                                             horizontal-stretch: 1;
                                             vertical-stretch: 1;
                                             spacing: 2px;
@@ -589,7 +620,7 @@ export component Settings inherits Window {
                                         }
                                         ToggleSwitch {
                                             horizontal-stretch: 0;
-                                            checked: root.link-default;
+                                            checked <=> root.link-default;
                                             theme: root.theme;
                                             toggled => { root.link-default-changed(); }
                                         }
@@ -597,7 +628,7 @@ export component Settings inherits Window {
                                 }
                                 Card {
                                     theme: root.theme;
-                                    HorizontalBox {
+                                    HorizontalLayout {
                                         spacing: 8px;
                                         Text {
                                             text: "Theme";
@@ -622,17 +653,17 @@ export component Settings inherits Window {
 
                         // --- Monitors tab ---
                         if root.tab == 1:
-                            VerticalBox {
+                            VerticalLayout {
                                 spacing: 8px;
 
                                 for item in root.monitor-model:
                                     Card {
                                         theme: root.theme;
                                         horizontal-stretch: 1;
-                                        VerticalBox {
+                                        VerticalLayout {
                                             spacing: 8px;
                                             // Row 1: имя (LineEdit) + бейдж типа подключения
-                                            HorizontalBox {
+                                            HorizontalLayout {
                                                 spacing: 8px;
                                                 LineEdit {
                                                     text: item.name;
@@ -662,7 +693,7 @@ export component Settings inherits Window {
                                                 }
                                             }
                                             // Row 2: Hide from flyout
-                                            HorizontalBox {
+                                            HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
                                                     text: "Hide from flyout";
@@ -680,7 +711,7 @@ export component Settings inherits Window {
                                                 }
                                             }
                                             // Row 3: Sub-Zero dimming
-                                            HorizontalBox {
+                                            HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
                                                     text: "Sub-Zero dimming";
@@ -697,8 +728,8 @@ export component Settings inherits Window {
                                                     }
                                                 }
                                             }
-                                            // Row 4: Dimming mode
-                                            HorizontalBox {
+                                            // Row 4: Dimming mode (Overlay vs Gamma LUT)
+                                            HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
                                                     text: "Dimming mode";
@@ -709,6 +740,7 @@ export component Settings inherits Window {
                                                 }
                                                 ComboBox {
                                                     model: ["Overlay (hidden from capture)", "Gamma LUT"];
+                                                    current-index: item.gamma-ramp ? 1 : 0;
                                                     selected(value) => {
                                                         root.monitor-mode-changed(item.id, value);
                                                     }
@@ -721,7 +753,7 @@ export component Settings inherits Window {
 
                         // --- Hotkeys tab ---
                         if root.tab == 2:
-                            VerticalBox {
+                            VerticalLayout {
                                 spacing: 12px;
 
                                 Text {
@@ -749,6 +781,7 @@ export component Settings inherits Window {
                                     captured(raw, mods) => { root.hotkey-captured("reset", raw, mods); }
                                 }
                             }
+                    }
                 }
             }
         }

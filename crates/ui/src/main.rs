@@ -418,6 +418,8 @@ fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &C
             m.backend_kind,
             BackendKind::SoftwareOverlay | BackendKind::Gamma
         );
+        // Gamma LUT vs Overlay — для ComboBox "Затемнение" на вкладке Monitors.
+        let gamma_ramp = mc.map(|c| c.gamma_ramp).unwrap_or(false);
         // Бейдж типа подключения для вкладки Monitors (DDC / WMI / SDR / SW).
         let type_badge = match m.connection {
             ConnectionType::DdcCi => "DDC",
@@ -432,6 +434,7 @@ fn rebuild_items(items: &mut Vec<MonitorItem>, monitors: &[MonitorInfo], cfg: &C
             is_software,
             type_badge: type_badge.into(),
             sub_zero,
+            gamma_ramp,
             hidden,
             id: m.id.0.clone().into(),
         });
@@ -793,6 +796,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
             s.on_monitor_mode_changed({
                 let cfg = cfg.clone();
+                let items = items.clone();
+                let refresh = refresh.clone();
                 #[cfg(target_os = "windows")]
                 let concrete_backend = concrete_backend.clone();
                 move |id, mode| {
@@ -804,6 +809,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         .or_default()
                         .gamma_ramp = gamma;
                     save_cfg(&cfg);
+                    // Обновляем модель, иначе ComboBox current-index отскокнет назад
+                    // (биндинг current-index: item.gamma-ramp ? 1 : 0).
+                    for it in items.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                        if it.id.as_str() == id.as_str() {
+                            it.gamma_ramp = gamma;
+                        }
+                    }
+                    refresh();
                     #[cfg(target_os = "windows")]
                     if let Some(wb) = concrete_backend.as_ref() {
                         wb.set_gamma_device(&id, gamma);

@@ -31,7 +31,8 @@ export component BrightnessSlider {
         touch-area.mouse-x >= thumb-cx - 10px && touch-area.mouse-x <= thumb-cx + 10px &&
         touch-area.mouse-y >= 6px && touch-area.mouse-y <= 26px;
 
-    height: sub-zero ? 40px : 26px;
+    // Sub-Zero: 48px (дорожка + подписи шкалы не вылезают); обычный: 32px hit area.
+    height: sub-zero ? 48px : 32px;
     width: 100%;
 
     forward-focus: focus-scope;
@@ -107,7 +108,8 @@ export component BrightnessSlider {
         if !root.enabled {
             return;
         }
-        let clamped = max(eff-min, min(maximum, v));
+        // Округляем до целого процента: ползунок щёлкает по шагам, без дробных значений.
+        let clamped = round(max(eff-min, min(maximum, v)));
         if (value == clamped) {
             return;
         }
@@ -199,9 +201,9 @@ export component BrightnessSlider {
             vertical-alignment: center;
             horizontal-alignment: left;
         }
-        // 0% находится на отметке (0 - (-50)) / (100 - (-50)) = 33.3% шкалы.
+        // 0% строго по позиции zero-cx (inset по радиусу thumb), а не по фикс. 33.3%.
         Text {
-            x: root.width * 0.333 - 15px;
+            x: root.zero-cx - 15px;
             y: 0;
             width: 30px;
             text: "0%";
