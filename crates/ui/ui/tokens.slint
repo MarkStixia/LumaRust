@@ -5,7 +5,9 @@
 export component Palette {
     in property <int> theme; // 0 = dark, 1 = light
 
-    in property <color> surface-flyout: theme == 0 ? #28282AE0 : #F3F3F3E0; // mica 88%
+    // Полностью непрозрачный: renderer-software рисует в непрозрачный HWND, а
+    // скругление/рамку рисует сама Windows 11 через DWM (см. apply_flyout_dwm).
+    in property <color> surface-flyout: theme == 0 ? #28282A : #F3F3F3;
     in property <color> surface-window: theme == 0 ? #202020 : #F3F3F3;
     in property <color> surface-card: theme == 0 ? #2D2D2F : #FBFBFB;
     in property <color> stroke: theme == 0 ? #FFFFFF17 : #00000014; // white 9% / black 8%

@@ -94,10 +94,12 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
         info.header.adapterId = path.targetInfo.adapterId;
         info.header.id = path.targetInfo.id;
         // SAFETY: header — первое поле DISPLAYCONFIG_TARGET_DEVICE_NAME, size заполнен.
+        // DisplayConfigGetDeviceInfo возвращает Win32-код ошибки: 0 (ERROR_SUCCESS)
+        // — УСПЕХ, а не BOOL. Код ошибки уже в возврате, GetLastError() не выставляется.
         let ok = DisplayConfigGetDeviceInfo(&mut info.header);
-        if ok == 0 {
+        if ok != 0 {
             tracing::warn!(
-                win32_error = GetLastError().0,
+                win32_error = ok,
                 "DisplayConfigGetDeviceInfo(GET_TARGET_NAME) failed for a path"
             );
             continue;
@@ -108,11 +110,12 @@ pub unsafe fn enumerate_displays() -> windows::core::Result<Vec<DisplayEntry>> {
         src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
         src.header.adapterId = path.sourceInfo.adapterId;
         src.header.id = path.sourceInfo.id;
-        let gdi_device_name = if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
+        let src_ok = DisplayConfigGetDeviceInfo(&mut src.header);
+        let gdi_device_name = if src_ok == 0 {
             wide_to_string(&src.viewGdiDeviceName)
         } else {
             tracing::warn!(
-                win32_error = GetLastError().0,
+                win32_error = src_ok,
                 "DisplayConfigGetDeviceInfo(GET_SOURCE_NAME) failed for a path"
             );
             String::new()
@@ -186,8 +189,8 @@ pub unsafe fn get_sdr_white_level(entry: &DisplayEntry) -> windows::core::Result
     info.header.adapterId = entry.adapter_luid;
     info.header.id = entry.target_id;
     let ok = DisplayConfigGetDeviceInfo(&mut info.header);
-    if ok == 0 {
-        return Err(win32_error(GetLastError().0 as i32));
+    if ok != 0 {
+        return Err(win32_error(ok));
     }
     Ok(info.SDRWhiteLevel)
 }
@@ -209,8 +212,8 @@ pub unsafe fn set_sdr_white_level(entry: &DisplayEntry, level: u32) -> windows::
         final_value: ((clamped - 1000) * 255 / 5000) as u8,
     };
     let ok = DisplayConfigSetDeviceInfo(&info.header);
-    if ok == 0 {
-        return Err(win32_error(GetLastError().0 as i32));
+    if ok != 0 {
+        return Err(win32_error(ok));
     }
     Ok(())
 }

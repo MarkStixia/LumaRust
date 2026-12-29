@@ -3,7 +3,6 @@
 //   below: brightness slider (Sub-Zero aware)
 // Шапка — HorizontalLayout (не Box с абсолютным x): процент не уезжает за край.
 
-import { VerticalBox } from "std-widgets.slint";
 import { Palette } from "../tokens.slint";
 import { BrightnessSlider } from "brightness_slider.slint";
 
@@ -19,7 +18,8 @@ export component MonitorRow {
 
     palette := Palette { theme: root.theme; }
 
-    VerticalBox {
+    VerticalLayout {
+        padding: 0;
         spacing: 2px;
 
         Rectangle {

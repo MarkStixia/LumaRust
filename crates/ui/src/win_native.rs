@@ -11,7 +11,7 @@ use std::sync::Arc;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -140,17 +140,24 @@ fn dwm_set(
     }
 }
 
-/// Flyout: скругления + transient backdrop (Acrylic/Mica поверх других окон).
-/// Возвращает false, если backdrop не поддерживается (Win10) — UI переключится
-/// на сплошной фон из Palette.
-pub fn apply_flyout_backdrop(hwnd: HWND) -> bool {
+/// Flyout (Win11): скругления углов рисует сам DWM (DWMWCP_ROUND), плюс
+/// immersive dark mode и тонкая рамка по контуру. БЕЗ DWMWA_SYSTEMBACKDROP_TYPE:
+/// renderer-software рисует в сплошной непрозрачный HWND, backdrop не нужен и
+/// раньше оставлял тёмные треугольники по углам (конфликт 10px-радиуса Slint с
+/// нативным 8px-скруглением Windows). Вызывается один раз после первого show().
+pub fn apply_flyout_dwm(hwnd: HWND, dark: bool) {
     let corner = dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
-    let backdrop = dwm_set(
-        hwnd,
-        DWMWA_SYSTEMBACKDROP_TYPE,
-        DWMSBT_TRANSIENTWINDOW.0 as u32,
+    let dark_ok = dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+    // COLORREF в формате 0x00BBGGRR: тёмная / светлая рамка 1px по контуру окна.
+    let border: u32 = if dark { 0x003D_3D3D } else { 0x00D0_D0D0 };
+    let border_ok = dwm_set(hwnd, DWMWA_BORDER_COLOR, border);
+    tracing::info!(
+        corner,
+        dark_ok,
+        border_ok,
+        dark,
+        "flyout DWM applied (corner+dark+border)"
     );
-    corner && backdrop
 }
 
 /// Settings: скругления + immersive dark mode + mainwindow backdrop (Mica).

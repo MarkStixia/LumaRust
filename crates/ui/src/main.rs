@@ -613,7 +613,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .any(|it| it.brightness < 0.0);
+            .any(|it| it.brightness < 0.0 || (it.is_software && it.brightness < 100.0));
         flyout.set_any_night(any_night);
         flyout.set_reset_enabled(any_night);
     }
@@ -979,6 +979,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         if let Some(s) = slot.as_ref() {
             tracing::info!("settings opened (lazy)");
             let _ = s.show();
+            // Win11: dark mode + backdrop применяются после show(), когда HWND реален
+            // (ленивое создание: до show() HWND ещё не существует).
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
+                let dark = s.get_theme() == 0;
+                let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                s.set_mica(mica);
+            }
         }
     });
 
@@ -1036,6 +1044,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     let refresh_night = refresh.clone();
     let flyout_night = flyout.as_weak();
     let cfg_night = cfg.clone();
+    let worker_night = worker.clone();
+    let handle_night = handle.clone();
     #[cfg(target_os = "windows")]
     let windows_backend_night = concrete_backend.clone();
     flyout.on_night_toggled(move || {
@@ -1050,23 +1060,65 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         if let Some(wb) = windows_backend_night.as_ref() {
             wb.set_sub_zero(night);
         }
-        for it in items_night
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
-        {
-            if it.sub_zero {
-                it.brightness = if night { -20.0 } else { 0.0 };
-                it.brightness_text = format!("{}%", it.brightness as i32).into();
+        // Обновляем модель и собираем затронутые мониторы для реальной отправки
+        // яркости (иначе переключение луны — только визуальное, железо не меняется).
+        let affected: Vec<(String, f32, bool, bool)> = {
+            let mut guard = items_night.lock().unwrap_or_else(|p| p.into_inner());
+            let mut v = Vec::new();
+            for it in guard.iter_mut() {
+                if it.sub_zero {
+                    it.brightness = if night { -20.0 } else { 0.0 };
+                    it.brightness_text = format!("{}%", it.brightness as i32).into();
+                    v.push((
+                        it.id.to_string(),
+                        it.brightness,
+                        it.sub_zero,
+                        it.is_software,
+                    ));
+                }
             }
-        }
+            v
+        };
         refresh_night();
+        let worker = worker_night.clone();
+        let handle = handle_night.clone();
+        handle.spawn(async move {
+            for (mid, brightness, sub_zero, is_software) in affected {
+                let mon_id = MonitorId::new(mid.clone());
+                let state = sub_zero_mapping(brightness, sub_zero, is_software);
+                let ov_id = if is_software {
+                    mon_id.clone()
+                } else {
+                    match mid.split_once('|') {
+                        Some((_, device)) => MonitorId::new(format!("overlay|{device}")),
+                        None => mon_id.clone(),
+                    }
+                };
+                let result: anyhow::Result<()> = async {
+                    if !is_software {
+                        worker.set_brightness(&mon_id, state.hardware).await?;
+                    }
+                    worker
+                        .set_brightness(&ov_id, state.overlay_brightness)
+                        .await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    tracing::warn!(
+                        error = %e,
+                        monitor = %mid,
+                        "night toggle brightness set failed"
+                    );
+                }
+            }
+        });
         // Синхронизируем лунку и Reset после переключения night/sub-zero.
         let any_night = items_night
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .any(|it| it.brightness < 0.0);
+            .any(|it| it.brightness < 0.0 || (it.is_software && it.brightness < 100.0));
         if let Some(f) = flyout_night.upgrade() {
             f.set_any_night(any_night);
             f.set_reset_enabled(any_night);
@@ -1077,11 +1129,31 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     let backend_reset = backend.clone();
     let notifier_reset = notifier.clone();
     let flyout_reset = flyout.as_weak();
+    let items_reset = items.clone();
+    let refresh_reset = refresh.clone();
     flyout.on_reset_clicked(move || {
         backend_reset.reset_software();
         notifier_reset.fire();
+        // Сбросить программное затемнение в модели: Sub-Zero (<0%) -> 0%,
+        // [SW] мониторы -> 100% (оверлей очищен reset_software -> полная яркость).
+        {
+            let mut guard = items_reset.lock().unwrap_or_else(|p| p.into_inner());
+            for it in guard.iter_mut() {
+                if it.brightness < 0.0 {
+                    it.brightness = 0.0;
+                }
+                if it.is_software {
+                    it.brightness = 100.0;
+                }
+                it.brightness_text = format!("{}%", it.brightness as i32).into();
+            }
+        }
+        refresh_reset();
         if let Some(f) = flyout_reset.upgrade() {
             f.set_status_text("Software dimming reset".into());
+            f.set_any_night(false);
+            f.set_reset_enabled(false);
+            f.set_night_active(false);
         }
         tracing::info!("emergency reset via UI");
     });
@@ -1098,7 +1170,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let (idx, sub_zero, is_software, any_night) = {
             let mut guard = items_bright.lock().unwrap_or_else(|p| p.into_inner());
             let idx = guard.iter().position(|it| it.id.as_str() == id.as_str());
-            let any_night = guard.iter().any(|it| it.brightness < 0.0);
+            // any_night считаем ПОСЛЕ обновления яркости: «есть программное
+            // затемнение» = любой монитор < 0% ИЛИ [SW] < 100%.
+            let any_night = guard
+                .iter()
+                .any(|it| it.brightness < 0.0 || (it.is_software && it.brightness < 100.0));
             match idx {
                 Some(i) => {
                     guard[i].brightness = value;
@@ -1124,22 +1200,32 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             .upgrade()
             .map(|f| f.get_linked())
             .unwrap_or(false);
-        let ids: Vec<String> = if linked {
-            items_bright
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .filter(|it| !it.hidden)
-                .map(|it| it.id.to_string())
-                .collect()
+        // linked: применяем яркость ко всем видимым мониторам, каждый со своими
+        // флагами (sub_zero, is_software) — иначе DDC-монитор получил бы SW-кривую
+        // и наоборот. Обновляем все видимые строки в items + shared_model.
+        let targets: Vec<(String, bool, bool)> = if linked {
+            let mut guard = items_bright.lock().unwrap_or_else(|p| p.into_inner());
+            let mut v = Vec::new();
+            for (i, it) in guard.iter_mut().enumerate() {
+                if it.hidden {
+                    continue;
+                }
+                it.brightness = value;
+                it.brightness_text = format!("{}%", value as i32).into();
+                let item = it.clone();
+                let model = shared_bright.0.clone();
+                model.set_row_data(i, item);
+                v.push((it.id.to_string(), it.sub_zero, it.is_software));
+            }
+            v
         } else {
-            vec![id.to_string()]
+            vec![(id.to_string(), sub_zero, is_software)]
         };
 
         let worker = worker_bright.clone();
         let handle = handle_bright.clone();
         handle.spawn(async move {
-            for mid in ids {
+            for (mid, sub_zero, is_software) in targets {
                 let mon_id = MonitorId::new(mid.clone());
                 // Единая монотонная кривая Sub-Zero (monitor_core::sub_zero):
                 // hardware фиксируется, оверлей берёт остаток — без скачков.
@@ -1186,30 +1272,47 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         win_native::trim_working_set();
     });
 
-    // --- Windows: DWM backdrop, toolwindow flyout, autostart, трей + hotkey'и ---
+    // Декор flyout (DWM corner+dark+border, toolwindow, focus-loss subclass) —
+    // ОДИН раз после первого показа, когда HWND реален и DWM-атрибуты применяются.
     #[cfg(target_os = "windows")]
-    {
-        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
-            // Win11: скругления углов + Acrylic/transient backdrop (системное размытие
-            // просвечивает через полупрозрачный фон Slint). Если backdrop не
-            // поддерживается (Win10) — mica=false, flyout откатится на сплошной фон Palette.
-            let mica = win_native::apply_flyout_backdrop(hwnd);
-            flyout.set_mica(mica);
-            win_native::make_flyout_toolwindow_topmost(hwnd);
-            let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
-                let flyout_weak = flyout.as_weak();
-                move || {
-                    let fw = flyout_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(f) = fw.upgrade() {
-                            tracing::info!("flyout_hide: hidden via focus loss");
-                            let _ = f.window().hide();
-                        }
-                    });
+    let flyout_dwm_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "windows")]
+    let on_hide_focus: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let flyout_weak = flyout.as_weak();
+        move || {
+            let fw = flyout_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(f) = fw.upgrade() {
+                    tracing::info!("flyout_hide: hidden via focus loss");
+                    let _ = f.window().hide();
                 }
             });
-            win_native::subclass_hide_on_focus_loss(hwnd, on_hide);
         }
+    });
+    #[cfg(target_os = "windows")]
+    let ensure_flyout_decor: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let done = flyout_dwm_done.clone();
+        let on_hide = on_hide_focus.clone();
+        let flyout_weak = flyout.as_weak();
+        move || {
+            if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return; // декор уже применён при первом показе
+            }
+            let dark = flyout_weak
+                .upgrade()
+                .map(|f| f.get_theme() == 0)
+                .unwrap_or(true);
+            if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                win_native::apply_flyout_dwm(hwnd, dark);
+                win_native::make_flyout_toolwindow_topmost(hwnd);
+                win_native::subclass_hide_on_focus_loss(hwnd, on_hide.clone());
+            }
+        }
+    });
+
+    // --- Windows: toolwindow flyout, autostart, трей + hotkey'и ---
+    #[cfg(target_os = "windows")]
+    {
         if cfg_lock(&cfg).autostart {
             if let Err(e) = win_native::set_autostart(true) {
                 tracing::warn!(error = %e, "autostart registry write failed");
@@ -1220,8 +1323,10 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let handle_tray = handle.clone();
         let on_toggle: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let flyout_weak = flyout.as_weak();
+            let decor = ensure_flyout_decor.clone();
             move || {
                 let fw = flyout_weak.clone();
+                let decor = decor.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(f) = fw.upgrade() {
                         let win = f.window();
@@ -1234,6 +1339,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             let phys_w = psize.width as i32;
                             let phys_h = psize.height as i32;
                             let _ = win.show();
+                            // DWM corner+dark+border + toolwindow + subclass — один раз.
+                            decor();
                             if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
                                 let (x, y) =
                                     win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
@@ -1358,6 +1465,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let flyout_timer = flyout.as_weak();
+        let decor = ensure_flyout_decor.clone();
         let _ = slint::invoke_from_event_loop(move || {
             slint::Timer::single_shot(std::time::Duration::from_millis(100), move || {
                 if let Some(f) = flyout_timer.upgrade() {
@@ -1370,6 +1478,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         tracing::error!(error = %e, "flyout show failed");
                         return;
                     }
+                    // DWM corner+dark+border + toolwindow + subclass — один раз после show.
+                    decor();
                     if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
                         let (x, y) = win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
                         win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);

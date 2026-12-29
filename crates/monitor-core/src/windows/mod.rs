@@ -392,7 +392,7 @@ fn list_monitors_with_overlay(
         let name = if !friendly.is_empty() {
             friendly
         } else if !sz_device.is_empty() {
-            sz_device.clone()
+            pretty_device_name(&sz_device)
         } else {
             "Display".to_string()
         };
@@ -458,6 +458,21 @@ fn wmi_display_name(instance_name: &str) -> String {
         .find(|s| !s.is_empty() && s.chars().any(|c| c.is_alphanumeric()))
         .unwrap_or(instance_name)
         .to_string()
+}
+
+/// Понятное имя дисплея из szDevice: `\\.\DISPLAY3` → `Display 3`.
+/// Фолбэк — последний сегмент пути, иначе `Display`.
+fn pretty_device_name(sz_device: &str) -> String {
+    let tail = sz_device.rsplit('\\').next().unwrap_or(sz_device);
+    if let Some(num) = tail.strip_prefix("DISPLAY") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return format!("Display {num}");
+        }
+    }
+    if !tail.is_empty() {
+        return tail.to_string();
+    }
+    "Display".to_string()
 }
 
 fn get_brightness_blocking(id: &str) -> Result<u8, BackendError> {
