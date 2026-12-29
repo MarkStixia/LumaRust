@@ -313,7 +313,7 @@ export component Flyout inherits Window {
     // Логическая высота окна: Rust пересчитывает по числу видимых мониторов
     // (normal/sub-zero) и выставляет при старте, после rescan и переключении
     // Hide/Sub-Zero. Окно не растягивается на фикс. 380px с пустотой снизу.
-    in-out property <float> dyn-height: 380.0;
+    in-out property <float> flyout-height: 380.0;
     // Системный акцент Windows. Rust выставляет при открытии окна
     // (read_system_accent + on_accent_for). Привязки ниже записывают глобал
     // Theme, поэтому он не фолдится в константу и обновляет все Palette
@@ -339,7 +339,7 @@ export component Flyout inherits Window {
 
     title: "LumaRust";
     width: 360px;
-    height: root.dyn-height * 1px;
+    height: root.flyout-height * 1px;
     no-frame: true;
     // Solid фон на самом Window: renderer-software рисует в непрозрачный HWND,
     // скругление и рамку рисует Windows 11 через DWM (apply_flyout_dwm).
@@ -432,12 +432,12 @@ export component Flyout inherits Window {
             vertical-stretch: 1;
             VerticalLayout {
                 width: 100%;
-                // alignment:start + явный spacing — строкиpacking у верхнего края
-                // без огромных пустых промежутков между мониторами.
-                alignment: start;
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
                 spacing: 8px;
-                padding-top: 4px;
-                padding-bottom: 4px;
+                alignment: start;
                 if root.monitor-model.length == 0:
                     Rectangle {
                         height: 120px;
@@ -451,27 +451,24 @@ export component Flyout inherits Window {
                             vertical-alignment: center;
                         }
                     }
+                // for-тело = MonitorRow напрямую (без обёртки Rectangle + if):
+                // обёртка с if ломала расчёт высоты строки (0px), и строки
+                // накладывались бутербродом. Модель уже отфильтрована по !hidden.
                 for item in root.monitor-model:
-                    Rectangle {
+                    MonitorRow {
                         width: 100%;
-                        // if (не visible): скрытый монитор — пустой Rectangle нулевой
-                        // высоты, не оставляет пустого места в списке.
-                        if item.hidden == false:
-                            MonitorRow {
-                                width: 100%;
-                                name: item.name;
-                                brightness: item.brightness;
-                                brightness-text: item.brightness-text;
-                                is-software: item.is-software;
-                                sub-zero: item.sub-zero;
-                                theme: root.theme;
-                                accent: Theme.accent;
-                                on-accent: Theme.on-accent;
-                                badge-label: L10n.badge-software;
-                                brightness-changed(v) => {
-                                    root.brightness-changed(item.id, v);
-                                }
-                            }
+                        name: item.name;
+                        brightness: item.brightness;
+                        brightness-text: item.brightness-text;
+                        is-software: item.is-software;
+                        sub-zero: item.sub-zero;
+                        theme: root.theme;
+                        accent: Theme.accent;
+                        on-accent: Theme.on-accent;
+                        badge-label: L10n.badge-software;
+                        brightness-changed(v) => {
+                            root.brightness-changed(item.id, v);
+                        }
                     }
             }
         }

@@ -126,7 +126,11 @@ fn main() {
     flyout.set_monitor_model(model(&items));
     flyout.set_any_night(true);
     flyout.set_linked(false);
-    render_png("/tmp/lumarust_ui_flyout_dark.png", &last_window(), 360, 380);
+    // Высота по формуле flyout_logical_height для 3 мониторов (56+76+76=208 строк):
+    // header 36 + window pad 16 + window spacing 12 + divider 1 + list pad 12
+    // + rows 208 + row spacing 16 + footer 44 = 345. Точная подгонка без пустоты.
+    flyout.set_flyout_height(345.0);
+    render_png("/tmp/lumarust_ui_flyout_dark.png", &last_window(), 360, 345);
     // Диагностика: один монитор на 380px — отделить вертикальное переполнение от горизонтального.
     let one = vec![items[0].clone()];
     let f1 = Flyout::new().expect("flyout one new");

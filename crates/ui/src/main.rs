@@ -564,18 +564,31 @@ fn status_reset_done(lang: &str) -> String {
 }
 
 /// Логическая высота Flyout по числу видимых мониторов. Окно подстраивается
-/// под контент (header 40 + padding 20 + footer 44 + normal*56 + sub-zero*72
-/// + (rows-1)*8 spacing), clamp 160..440; +32 если виден status-toast.
-/// Держим в Rust, т.к. Slint-выражения не умеют агрегировать модель.
+/// под контент: header(36) + outer_padding(16) + list_padding(12) +
+/// sum(if sub_zero {76} else {56}) + (visible_count-1)*8 spacing + footer(44)
+/// + status_bar(32 если виден), clamp 160..440. Высоты строк совпадают с
+/// MonitorRow.height. Держим в Rust, т.к. Slint-выражения не агрегируют модель.
 fn flyout_logical_height(items: &[MonitorItem], status_visible: bool) -> f32 {
     let visible: Vec<&MonitorItem> = items.iter().filter(|i| !i.hidden).collect();
-    let normal = visible.iter().filter(|i| !i.sub_zero).count() as f32;
-    let subzero = visible.iter().filter(|i| i.sub_zero).count() as f32;
-    let rows = visible.len() as i32;
-    let mut h =
-        40.0 + 20.0 + 44.0 + normal * 56.0 + subzero * 72.0 + (rows - 1).max(0) as f32 * 8.0;
+    // Сумма высот строк: Sub-Zero 76px, обычный 56px — совпадает с MonitorRow.height.
+    let rows_h: f32 = visible
+        .iter()
+        .map(|i| if i.sub_zero { 76.0 } else { 56.0 })
+        .sum();
+    let count = visible.len();
+    // Ячейки раскладки Window (VerticalLayout padding 8 + spacing 4) и разделитель
+    // футера учтены явно, чтобы окно было точно по контенту: без пустой зоны снизу
+    // и без обрезки подписей нижнего слайдера.
+    let mut h = 36.0 // header
+        + 16.0 // window padding (8px + 8px)
+        + 12.0 // window VerticalLayout spacing (3 gap * 4px)
+        + 1.0 // footer divider (1px line)
+        + 12.0 // list padding (6px + 6px ScrollView)
+        + rows_h
+        + (count.saturating_sub(1) as f32) * 8.0 // spacing между строками
+        + 44.0; // footer
     if status_visible {
-        h += 32.0;
+        h += 32.0; // status toast
     }
     h.clamp(160.0, 440.0)
 }
@@ -680,27 +693,33 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
-    // Единая модель для обоих окон. Держим Rc<VecModel> и мутируем on-place:
-    // set_row_data при drag яркости (обновляется только строка, for-loop и
-    // захват указателя не рвутся), set_vec — при полном перестроении (rescan).
-    let shared_model = Arc::new(UiModel(Rc::new(VecModel::from(Vec::new()))));
+    // Две модели: all_model (все мониторы, включая скрытые) → Settings (вкладка
+    // Monitors с переключателями Hide/Sub-Zero); visible_model (только !hidden) →
+    // Flyout (for-тело = MonitorRow без обёртки if). Раньше была одна модель +
+    // `if item.hidden` внутри for-цикла, что ломало расчёт высоты строк (0px) и
+    // складывало мониторы бутербродом. set_row_data при drag, set_vec — при rescan.
+    let all_model = Arc::new(UiModel(Rc::new(VecModel::from(Vec::new()))));
+    let visible_model = Arc::new(UiModel(Rc::new(VecModel::from(Vec::new()))));
 
     let items_for_refresh = items.clone();
-    let shared_for_refresh = shared_model.clone();
+    let all_for_refresh = all_model.clone();
+    let visible_for_refresh = visible_model.clone();
     let flyout_height_weak = flyout.as_weak();
     let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let items_clone = items_for_refresh
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        shared_for_refresh.0.set_vec(items_clone.clone());
+        all_for_refresh.0.set_vec(items_clone.clone());
+        let visible: Vec<MonitorItem> = items_clone.iter().filter(|i| !i.hidden).cloned().collect();
+        visible_for_refresh.0.set_vec(visible.clone());
         // Динамическая высота Flyout: окно подстраивается под число видимых
         // мониторов, без пустоты на фикс. 380px. refresh() дёргается при старте,
         // rescan и переключении Hide/Sub-Zero — высота всегда актуальна.
         if let Some(f) = flyout_height_weak.upgrade() {
             let status_visible = !f.get_status_text().as_str().is_empty();
-            let h = flyout_logical_height(&items_clone, status_visible);
-            f.set_dyn_height(h);
+            let h = flyout_logical_height(&visible, status_visible);
+            f.set_flyout_height(h);
             // Если Flyout видим — пересчитать позицию у панели задач под новую
             // высоту (иначе окно «висит» выше таскбара после сжатия).
             #[cfg(target_os = "windows")]
@@ -710,7 +729,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
                         let scale = win.scale_factor();
                         let phys_w = (360.0 * scale) as i32;
-                        let phys_h = (h * scale) as i32;
+                        let phys_h = (h * scale).round() as i32;
                         let (x, y) = win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
                         win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
                     }
@@ -719,8 +738,9 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         }
     });
 
-    // Привязать модель к flyout один раз; Settings привяжет свою модель в фабрике.
-    flyout.set_monitor_model(ModelRc::from(shared_model.0.clone()));
+    // Flyout привязан к отфильтрованной visible_model; Settings привяжет
+    // all_model в фабрике (лениво).
+    flyout.set_monitor_model(ModelRc::from(visible_model.0.clone()));
 
     // Изменения из CLI/hotkey/трея → обновление UI внутри event loop Slint.
     let refresh_for_notify = refresh.clone();
@@ -785,7 +805,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     let make_settings: Arc<dyn Fn() -> Settings + Send + Sync> = {
         let items = items.clone();
         let cfg = cfg.clone();
-        let shared_model = shared_model.clone();
+        let all_model = all_model.clone();
         let refresh = refresh.clone();
         let flyout_weak_cell = flyout_weak_cell.clone();
         let settings_slot = settings_slot.clone();
@@ -795,7 +815,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let hotkeys_ctrl_cb = hotkeys_ctrl_cb.clone();
         Arc::new(move || {
             let s = Settings::new().expect("Settings::new failed");
-            s.set_monitor_model(ModelRc::from(shared_model.0.clone()));
+            s.set_monitor_model(ModelRc::from(all_model.0.clone()));
             {
                 let c = cfg_lock(&cfg);
                 let theme = theme_from_pref(&c.theme);
@@ -1352,7 +1372,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     // --- Ползунок/колесо яркости: оптимистичное обновление модели + очередь воркера ---
     let items_bright = items.clone();
-    let shared_bright = shared_model.clone();
+    let all_bright = all_model.clone();
+    let visible_bright = visible_model.clone();
     let flyout_link_bright = flyout.as_weak();
     let worker_bright = worker.clone();
     let handle_bright = handle.clone();
@@ -1377,9 +1398,16 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             }
         };
         if let Some(i) = idx {
-            let item = items_bright.lock().unwrap_or_else(|p| p.into_inner())[i].clone();
-            let model = shared_bright.0.clone();
-            model.set_row_data(i, item);
+            let (item, vis_idx) = {
+                let guard = items_bright.lock().unwrap_or_else(|p| p.into_inner());
+                let item = guard[i].clone();
+                // visible-индекс = число нескрытых мониторов до i (позиция в
+                // отфильтрованной visible_model, которую рендерит Flyout).
+                let vis_idx = guard.iter().take(i).filter(|x| !x.hidden).count();
+                (item, vis_idx)
+            };
+            all_bright.0.set_row_data(i, item.clone());
+            visible_bright.0.set_row_data(vis_idx, item);
         }
         // Лунка в футере подсвечивается, когда хотя бы один монитор ушёл в Sub-Zero.
         // Reset активен при том же условии (есть что сбрасывать).
@@ -1394,10 +1422,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             .unwrap_or(false);
         // linked: применяем яркость ко всем видимым мониторам, каждый со своими
         // флагами (sub_zero, is_software) — иначе DDC-монитор получил бы SW-кривую
-        // и наоборот. Обновляем все видимые строки в items + shared_model.
+        // и наоборот. Обновляем все видимые строки в items + all_model + visible_model.
         let targets: Vec<(String, bool, bool)> = if linked {
             let mut guard = items_bright.lock().unwrap_or_else(|p| p.into_inner());
             let mut v = Vec::new();
+            let mut vis_idx = 0usize;
             for (i, it) in guard.iter_mut().enumerate() {
                 if it.hidden {
                     continue;
@@ -1405,8 +1434,9 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 it.brightness = value;
                 it.brightness_text = format!("{}%", value as i32).into();
                 let item = it.clone();
-                let model = shared_bright.0.clone();
-                model.set_row_data(i, item);
+                all_bright.0.set_row_data(i, item.clone());
+                visible_bright.0.set_row_data(vis_idx, item);
+                vis_idx += 1;
                 v.push((it.id.to_string(), it.sub_zero, it.is_software));
             }
             v
