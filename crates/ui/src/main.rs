@@ -1965,7 +1965,11 @@ fn dispatch_ui_target(
     settings_slot: Arc<SendSync<Mutex<Option<Settings>>>>,
 ) -> anyhow::Result<()> {
     match target {
-        "flyout" => on_force_flyout(),
+        "flyout" => {
+            // QA: закрепить flyout (без автоскрытия по потере фокуса) и показать.
+            win_native::set_qa_flyout_pin(true);
+            on_force_flyout();
+        }
         "tray-menu" => {
             let (cx, cy) = win_native::cursor_pos();
             on_context_menu(cx, cy);

@@ -325,13 +325,19 @@ unsafe extern "system" fn flyout_wndproc(
         WM_KILLFOCUS => {
             SUBCLASS.with(|s| {
                 if let Some(c) = s.borrow().as_ref() {
-                    let now = now_ms();
-                    // Cooldown от момента ПОКАЗА: не скрывать flyout сразу после открытия.
-                    if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
-                        tracing::info!("focus_lost: hiding flyout");
-                        (c.on_hide)();
+                    if QA_FLYOUT_PIN.load(std::sync::atomic::Ordering::SeqCst) {
+                        tracing::info!("focus_lost: QA pin active, keeping flyout visible");
                     } else {
-                        tracing::info!("focus_lost: within 350ms cooldown after show, ignoring");
+                        let now = now_ms();
+                        // Cooldown от момента ПОКАЗА: не скрывать flyout сразу после открытия.
+                        if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
+                            tracing::info!("focus_lost: hiding flyout");
+                            (c.on_hide)();
+                        } else {
+                            tracing::info!(
+                                "focus_lost: within 350ms cooldown after show, ignoring"
+                            );
+                        }
                     }
                 }
             });
@@ -341,10 +347,16 @@ unsafe extern "system" fn flyout_wndproc(
             if wparam.0 == 0 {
                 SUBCLASS.with(|s| {
                     if let Some(c) = s.borrow().as_ref() {
-                        let now = now_ms();
-                        if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
-                            tracing::info!("focus_lost (app deactivate): hiding flyout");
-                            (c.on_hide)();
+                        if QA_FLYOUT_PIN.load(std::sync::atomic::Ordering::SeqCst) {
+                            tracing::info!(
+                                "focus_lost (app deactivate): QA pin active, keeping flyout"
+                            );
+                        } else {
+                            let now = now_ms();
+                            if now.saturating_sub(c.last_show_ms.get()) >= FOCUS_LOSS_COOLDOWN_MS {
+                                tracing::info!("focus_lost (app deactivate): hiding flyout");
+                                (c.on_hide)();
+                            }
                         }
                     }
                 });
@@ -478,6 +490,14 @@ pub fn set_foreground(hwnd: HWND) {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
     }
+}
+
+// QA: когда true — flyout не автоскрывается по потере фокуса/деактивации
+// приложения (иначе окно исчезает до скриншота). Ставится через --ui-show flyout.
+pub static QA_FLYOUT_PIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_qa_flyout_pin(v: bool) {
+    QA_FLYOUT_PIN.store(v, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Центрировать окно Settings на work area монитора с курсором + перевести в
