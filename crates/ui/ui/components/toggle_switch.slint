@@ -7,9 +7,16 @@ export component ToggleSwitch {
     in-out property <bool> checked;
     in property <bool> enabled: true;
     in property <int> theme: 0;
+    // Системный акцент Windows — пробрасывается инстанциацией из Theme.
+    in property <color> accent: #60CDFF;
+    in property <color> on-accent: #003049;
     callback toggled;
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: root.accent;
+        on-accent: root.on-accent;
+    }
     width: 40px;
     height: 20px;
 

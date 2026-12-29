@@ -2,6 +2,11 @@
 // theme: 0 = dark, 1 = light. Colors resolve via ternary so a single Palette
 // component can be reused by every window and child component.
 
+// Глобальная тема-синглтон `Theme` определена в корне settings.slint (exported из
+// корня -> runtime-глобал). Rust выставляет системный акцент Windows и режим
+// (dark/light) ОДИН раз при открытии Flyout/Settings через Theme::get(&win).set_accent(...),
+// и все Palette/ползунки/свитчи мгновенно перекрашиваются в цвет Windows.
+
 export component Palette {
     in property <int> theme; // 0 = dark, 1 = light
 
@@ -14,8 +19,10 @@ export component Palette {
     in property <color> hover: theme == 0 ? #FFFFFF12 : #0000000E; // white 7% / black 5.5%
     in property <color> text-primary: theme == 0 ? #FFFFFF : #1B1B1B;
     in property <color> text-secondary: theme == 0 ? #C5C5C5 : #5F5F5F;
-    in property <color> accent: theme == 0 ? #60CDFF : #005FB8;
-    in property <color> on-accent: theme == 0 ? #003049 : #FFFFFF;
+    // Акцент и on-accent переопределяются инстанциацией из глобала Theme
+    // (системный цвет Windows); дефолт — fallback #60CDFF/#003049.
+    in property <color> accent: #60CDFF;
+    in property <color> on-accent: #003049;
     in property <color> night: theme == 0 ? #B99AFF : #7A4FC0;
     in property <color> track: theme == 0 ? #9A9A9A : #8A8A8A;
     in property <color> thumb-ring: theme == 0 ? #454545 : #FFFFFF;

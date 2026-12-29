@@ -13,10 +13,17 @@ export component MonitorRow {
     in property <bool> is-software;
     in property <bool> sub-zero;
     in property <int> theme: 0;
+    // Системный акцент Windows — пробрасывается инстанциацией из Theme.
+    in property <color> accent: #60CDFF;
+    in property <color> on-accent: #003049;
 
     callback brightness-changed(float);
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: root.accent;
+        on-accent: root.on-accent;
+    }
 
     VerticalLayout {
         padding: 0;
@@ -121,6 +128,8 @@ export component MonitorRow {
             value: root.brightness;
             sub-zero: root.sub-zero;
             theme: root.theme;
+            accent: root.accent;
+            on-accent: root.on-accent;
             changed(v) => {
                 root.brightness = v;
                 root.brightness-changed(v);

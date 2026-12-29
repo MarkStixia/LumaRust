@@ -15,9 +15,16 @@ export component BrightnessSlider {
     in property <bool> sub-zero: false;
     in property <bool> enabled: true;
     in property <int> theme: 0;
+    // Системный акцент Windows — пробрасывается инстанциацией из Theme.
+    in property <color> accent: #60CDFF;
+    in property <color> on-accent: #003049;
     callback changed(float);
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: root.accent;
+        on-accent: root.on-accent;
+    }
 
     property <float> eff-min: sub-zero ? -50 : minimum;
     property <float> frac: (value - eff-min) / (maximum - eff-min);

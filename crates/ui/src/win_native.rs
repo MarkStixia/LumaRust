@@ -21,8 +21,9 @@ use windows::Win32::System::Memory::{
     SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{
@@ -408,4 +409,152 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+// === Системный акцент и тема Windows (Блок 2) ===
+
+const ACCENT_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+/// Фолбэк акцента: HKCU\Software\Microsoft\Windows\DWM → AccentColor.
+const DWM_ACCENT_KEY: &str = "Software\\Microsoft\\Windows\\DWM";
+/// Системная тема: AppsUseLightTheme.
+const PERSONALIZE_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+/// Открыть подиндекс HKCU для чтения. None, если ключ не найден.
+fn open_hkcu_read(sub: &str) -> Option<HKEY> {
+    unsafe {
+        let wide: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut key = HKEY::default();
+        let err = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        );
+        if err.0 == 0 {
+            Some(key)
+        } else {
+            None
+        }
+    }
+}
+
+/// Реальная системная тема: `AppsUseLightTheme` (0 = Dark, 1 = Light).
+/// По умолчанию dark (0), если реестр недоступен.
+pub fn read_system_theme() -> i32 {
+    let Some(key) = open_hkcu_read(PERSONALIZE_KEY) else {
+        return 0;
+    };
+    unsafe {
+        let name: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut val = 0u32;
+        let mut size = 4u32;
+        let mut vtype = REG_VALUE_TYPE(0);
+        let err = RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut vtype),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if err.0 != 0 {
+            return 0;
+        }
+        if val == 1 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// Системный акцент Windows (RGB). `dark` — вариант для тёмного фона.
+/// AccentPalette (32 байта, 8 цветов R,G,B,A): тёмная тема — AccentLight2
+/// (байты 4..7), светлая — AccentDark1 (байты 16..19). Фолбэк 1: DWM
+/// AccentColor (0xAABBGGRR). Фолбэк 2: #60CDFF (dark) / #005FB8 (light).
+pub fn read_system_accent(dark: bool) -> (u8, u8, u8) {
+    if let Some(c) = read_accent_palette(dark) {
+        return c;
+    }
+    if let Some(c) = read_dwm_accent_color() {
+        return c;
+    }
+    if dark {
+        (0x60, 0xCD, 0xFF)
+    } else {
+        (0x00, 0x5F, 0xB8)
+    }
+}
+
+fn read_accent_palette(dark: bool) -> Option<(u8, u8, u8)> {
+    let key = open_hkcu_read(ACCENT_KEY)?;
+    unsafe {
+        let name: Vec<u16> = "AccentPalette"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data = [0u8; 32];
+        let mut size = 32u32;
+        let mut vtype = REG_VALUE_TYPE(0);
+        let err = RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut vtype),
+            Some(data.as_mut_ptr()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if err.0 != 0 || vtype != REG_BINARY || size < 20 {
+            return None;
+        }
+        let off = if dark { 4usize } else { 16usize };
+        Some((data[off], data[off + 1], data[off + 2]))
+    }
+}
+
+/// Фолбэк акцента: HKCU\Software\Microsoft\Windows\DWM → AccentColor (0xAABBGGRR).
+fn read_dwm_accent_color() -> Option<(u8, u8, u8)> {
+    let key = open_hkcu_read(DWM_ACCENT_KEY)?;
+    unsafe {
+        let name: Vec<u16> = "AccentColor"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut val = 0u32;
+        let mut size = 4u32;
+        let mut vtype = REG_VALUE_TYPE(0);
+        let err = RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut vtype),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if err.0 != 0 || vtype != REG_DWORD {
+            return None;
+        }
+        Some((
+            (val & 0xFF) as u8,
+            ((val >> 8) & 0xFF) as u8,
+            ((val >> 16) & 0xFF) as u8,
+        ))
+    }
+}
+
+/// Контрастный текст поверх акцента по яркости: luma > 150 → чёрный, иначе белый.
+pub fn on_accent_for(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if luma > 150.0 {
+        (0x00, 0x00, 0x00)
+    } else {
+        (0xFF, 0xFF, 0xFF)
+    }
 }

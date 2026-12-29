@@ -22,6 +22,20 @@ export struct MonitorItem {
     id: string,
 }
 
+// Глобальная тема-синглтон (определена в корне -> exported -> runtime-глобал).
+// Rust выставляет системный акцент Windows и режим ОДИН раз при открытии
+// Flyout/Settings: Theme::get(&win).set_accent(...) / set_on_accent(...) / set_mode(...).
+// Все Palette (через инстанциации с accent: Theme.accent) мгновенно перекрашиваются
+// в текущий цвет Windows без polling-потока.
+export global Theme {
+    // 0 = dark, 1 = light — реальная системная тема (AppsUseLightTheme).
+    in-out property <int> mode: 0;
+    // Системный акцент (HKCU AccentPalette / DWM AccentColor), fallback #60CDFF/#005FB8.
+    in-out property <color> accent: #60CDFF;
+    // Контрастный текст поверх акцента (по яркости акцента).
+    in-out property <color> on-accent: #003049;
+}
+
 // 28×28 icon button in the flyout header (vector Path icon), hover tooltip.
 component HeaderButton {
     in property <string> commands;
@@ -31,7 +45,11 @@ component HeaderButton {
     in-out property <bool> active: false;
     callback clicked;
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
     width: 28px;
     height: 28px;
 
@@ -91,7 +109,11 @@ component PillButton {
     in property <int> theme: 0;
     callback clicked;
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
     height: 28px;
     horizontal-stretch: 0;
 
@@ -149,7 +171,11 @@ component NavButton {
     in property <int> theme: 0;
     callback clicked;
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
     height: 32px;
 
     Rectangle {
@@ -186,7 +212,11 @@ component NavButton {
 // One settings card: surface-card bg, stroke border, radius 8, 12px padding.
 component Card {
     in property <int> theme: 0;
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
     width: 100%;
 
     Rectangle {
@@ -222,6 +252,12 @@ export component Flyout inherits Window {
     // (normal/sub-zero) и выставляет при старте, после rescan и переключении
     // Hide/Sub-Zero. Окно не растягивается на фикс. 380px с пустотой снизу.
     in-out property <float> dyn-height: 380.0;
+    // Системный акцент Windows. Rust выставляет при открытии окна
+    // (read_system_accent + on_accent_for). Привязки ниже записывают глобал
+    // Theme, поэтому он не фолдится в константу и обновляет все Palette
+    // сразу после set_accent/set_on_accent из Rust.
+    in-out property <color> accent: #60CDFF;
+    in-out property <color> on-accent: #003049;
 
     callback link-toggled;
     callback rescan-clicked;
@@ -231,7 +267,13 @@ export component Flyout inherits Window {
     callback hide-clicked;
     callback brightness-changed(string, float);
 
-    palette := Palette { theme: root.theme; }
+    // Ссылка на глобал Theme из корня (settings.slint) делает его exported/runtime
+    // и генерируемым; Rust выставляет акцент через Theme::get(&flyout).set_accent(...).
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
 
     title: "LumaRust";
     width: 360px;
@@ -361,6 +403,8 @@ export component Flyout inherits Window {
                                 is-software: item.is-software;
                                 sub-zero: item.sub-zero;
                                 theme: root.theme;
+                                accent: Theme.accent;
+                                on-accent: Theme.on-accent;
                                 brightness-changed(v) => {
                                     root.brightness-changed(item.id, v);
                                 }
@@ -411,7 +455,11 @@ component HotkeyCard {
     // raw — символ клавиши (event.text), mods — префикс модификаторов "Ctrl+Alt+".
     callback captured(string, string);
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
 
     scope := FocusScope {
         width: 0;
@@ -498,7 +546,11 @@ export component Settings inherits Window {
     callback monitor-name-changed(string, string);
     callback hotkey-captured(string, string, string);
 
-    palette := Palette { theme: root.theme; }
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
 
     title: "LumaRust Settings";
     min-width: 520px;
@@ -605,6 +657,8 @@ export component Settings inherits Window {
                                             horizontal-stretch: 0;
                                             checked <=> root.autostart;
                                             theme: root.theme;
+                                            accent: Theme.accent;
+                                            on-accent: Theme.on-accent;
                                             toggled => { root.autostart-changed(); }
                                         }
                                     }
@@ -633,6 +687,8 @@ export component Settings inherits Window {
                                             horizontal-stretch: 0;
                                             checked <=> root.link-default;
                                             theme: root.theme;
+                                            accent: Theme.accent;
+                                            on-accent: Theme.on-accent;
                                             toggled => { root.link-default-changed(); }
                                         }
                                     }
@@ -716,6 +772,8 @@ export component Settings inherits Window {
                                                 ToggleSwitch {
                                                     checked: item.hidden;
                                                     theme: root.theme;
+                                                    accent: Theme.accent;
+                                                    on-accent: Theme.on-accent;
                                                     toggled => {
                                                         root.monitor-hidden-toggled(item.id, !item.hidden);
                                                     }
@@ -734,6 +792,8 @@ export component Settings inherits Window {
                                                 ToggleSwitch {
                                                     checked: item.sub-zero;
                                                     theme: root.theme;
+                                                    accent: Theme.accent;
+                                                    on-accent: Theme.on-accent;
                                                     toggled => {
                                                         root.monitor-subzero-toggled(item.id, !item.sub-zero);
                                                     }

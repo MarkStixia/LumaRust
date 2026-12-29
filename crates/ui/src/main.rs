@@ -454,14 +454,49 @@ impl<T> std::ops::Deref for SendSync<T> {
     }
 }
 
-/// System/Dark → тёмная палитра (0), Light → светлая (1). System на Windows = dark.
+/// System → реальная системная тема Windows (AppsUseLightTheme: 0=dark, 1=light),
+/// Dark → тёмная (0), Light → светлая (1).
 fn theme_from_pref(pref: &str) -> i32 {
-    if pref == "Light" {
-        1
-    } else {
-        0
+    match pref {
+        "Light" => 1,
+        "Dark" => 0,
+        _ => system_theme_mode(),
     }
 }
+
+#[cfg(target_os = "windows")]
+fn system_theme_mode() -> i32 {
+    win_native::read_system_theme()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_theme_mode() -> i32 {
+    0
+}
+
+/// Выставляет системный акцент Windows + режим (dark/light) в глобал `Theme`.
+/// Глобал общий для Flyout и Settings (один инстанс на compilation unit), поэтому
+/// достаточно одного set через любой экземпляр окна. Вызывается на старте и при
+/// смене theme-pref — ползунки/свитчи/индикаторы перекрашиваются без polling.
+#[cfg(target_os = "windows")]
+fn apply_system_theme(flyout: &Flyout) {
+    let mode = win_native::read_system_theme(); // 0 = dark, 1 = light
+    let dark = mode == 0;
+    let (r, g, b) = win_native::read_system_accent(dark);
+    let (orr, og, ob) = win_native::on_accent_for(r, g, b);
+    let argb = |c: (u8, u8, u8)| -> slint::Color {
+        slint::Color::from_argb_encoded(
+            0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32),
+        )
+    };
+    let theme = flyout.global::<Theme>();
+    theme.set_mode(mode);
+    theme.set_accent(argb((r, g, b)));
+    theme.set_on_accent(argb((orr, og, ob)));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_system_theme(_flyout: &Flyout) {}
 
 /// Логическая высота Flyout по числу видимых мониторов. Окно подстраивается
 /// под контент (header 40 + padding 20 + footer 44 + normal*56 + sub-zero*72
@@ -573,6 +608,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
 
     let flyout = Flyout::new()?;
     tracing::info!("slint flyout window created");
+    // Системный акцент + режим Windows в глобал Theme — один раз на старте.
+    apply_system_theme(&flyout);
 
     let items: Arc<Mutex<Vec<MonitorItem>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -732,6 +769,8 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         .and_then(|w| w.upgrade())
                     {
                         f.set_theme(theme);
+                        // Перечитать вариант акцента под новый dark/light (System↔Light).
+                        apply_system_theme(&f);
                     }
                     if let Some(s) = settings_slot
                         .lock()
