@@ -1285,7 +1285,12 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             }
             v
         };
-        refresh_night();
+        // Отложенный refresh: set_vec + set_flyout_height + show_flyout_window
+        // выполняются на следующем тике event loop, вне scope wndproc/dispatch
+        // night-toggled (иначе RefCell re-entrancy: SUBCLASS.borrow_mut() под
+        // борроу flyout_wndproc, который держится через CallWindowProcW).
+        let rn = refresh_night.clone();
+        let _ = slint::invoke_from_event_loop(move || rn());
         let worker = worker_night.clone();
         let handle = handle_night.clone();
         handle.spawn(async move {
@@ -1617,32 +1622,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 });
             }
         });
-        // QA: диспатч синтетического клика по пилюле «Ночь» — точь-в-точь путь
-        // реального клика (dispatch_event -> process_mouse_input -> item_rc.borrow()
-        // удерживается через весь колбэк night-toggled -> refresh()).
-        let on_night_click: Arc<dyn Fn() + Send + Sync> = Arc::new({
-            let flyout_weak = flyout.as_weak();
-            move || {
-                let fw = flyout_weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(f) = fw.upgrade() {
-                        let h = f.get_flyout_height();
-                        // Центр пилюли «Ночь / Sub-Zero» в локальных logical px окна:
-                        // footer padding-left 12 + VL padding 8 = 20; ширина пилюли ~140.
-                        let pos = slint::LogicalPosition::new(90.0, h - 26.0);
-                        let win = f.window();
-                        win.dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                            position: pos,
-                            button: slint::platform::PointerEventButton::Left,
-                        });
-                        win.dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                            position: pos,
-                            button: slint::platform::PointerEventButton::Left,
-                        });
-                        tracing::info!(h, "qa: night-click dispatched");
-                    }
-                });
-            }
+        // QA: реальный OS-клик (SetCursorPos + mouse_event) по пилюле «Ночь» —
+        // идёт через полный путь WM_LBUTTONUP -> flyout_wndproc -> CallWindowProcW
+        // -> winit -> dispatch -> night-toggled -> refresh() -> show_flyout_window.
+        // Воспроизводит краш RefCell (борроу wndproc через CallWindowProcW).
+        let on_night_click: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = slint::invoke_from_event_loop(move || {
+                win_native::qa_click_flyout_pill();
+            });
         });
         let on_change_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
         let (inc, dec, rst) = {

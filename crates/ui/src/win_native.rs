@@ -31,10 +31,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WM_ACTIVATEAPP, WM_KILLFOCUS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PostMessageW, SetCursorPos,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE,
+    HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
@@ -364,18 +365,18 @@ unsafe extern "system" fn flyout_wndproc(
         }
         _ => {}
     }
-    SUBCLASS.with(|s| {
-        if let Some(c) = s.borrow().as_ref() {
-            let orig: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT> =
-                Some(std::mem::transmute::<
-                    isize,
-                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-                >(c.orig));
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-        } else {
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+    // Копируем orig из borrow и ОСВОБОЖДАЕМ guard до CallWindowProcW: иначе
+    // рекурсивный вызов (winit -> dispatch -> night-toggled -> refresh ->
+    // show_flyout_window -> SUBCLASS.borrow_mut()) паникует «RefCell already borrowed».
+    let orig = SUBCLASS.with(|s| s.borrow().as_ref().map(|c| c.orig));
+    match orig {
+        Some(o) => {
+            let orig: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(o);
+            CallWindowProcW(Some(orig), hwnd, msg, wparam, lparam)
         }
-    })
+        None => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 /// Subclass'нуть wndproc окна меню трея: при потере фокуса / деактивации
@@ -420,18 +421,16 @@ unsafe extern "system" fn menu_wndproc(
         }
         _ => {}
     }
-    MENU_SUBCLASS.with(|s| {
-        if let Some(c) = s.borrow().as_ref() {
-            let orig: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT> =
-                Some(std::mem::transmute::<
-                    isize,
-                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-                >(c.orig));
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-        } else {
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+    // Аналогично flyout: освобождаем borrow до CallWindowProcW.
+    let orig = MENU_SUBCLASS.with(|s| s.borrow().as_ref().map(|c| c.orig));
+    match orig {
+        Some(o) => {
+            let orig: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(o);
+            CallWindowProcW(Some(orig), hwnd, msg, wparam, lparam)
         }
-    })
+        None => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 /// Показать окно меню трея у курсора (physical px) + DWM-скругление/бордер.
@@ -498,6 +497,50 @@ pub static QA_FLYOUT_PIN: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 pub fn set_qa_flyout_pin(v: bool) {
     QA_FLYOUT_PIN.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// QA: реальный клик по пилюле «Ночь / Sub-Zero» в flyout через полный путь
+/// wndproc: PostMessage(WM_LBUTTONDOWN/UP) -> flyout_wndproc -> CallWindowProcW
+/// -> winit -> dispatch -> night-toggled -> refresh() -> show_flyout_window ->
+/// SUBCLASS.borrow_mut(). Воспроизводит краш «RefCell already borrowed» (борроу
+/// wndproc держался через CallWindowProcW). Вызывать когда flyout показан и в
+/// foreground (on_force_flyout).
+pub fn qa_click_flyout_pill() {
+    unsafe {
+        let hwnd = match find_hwnd_by_title("LumaRust") {
+            Some(h) => h,
+            None => {
+                tracing::warn!("qa_click_flyout_pill: flyout hwnd not found");
+                return;
+            }
+        };
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            tracing::warn!("qa_click_flyout_pill: GetWindowRect failed");
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        // Physical-высота окна; пилюля у нижнего края (footer), локальные logical (90, h-26).
+        let phys_h = rect.bottom - rect.top;
+        // Координаты клика в client px (physical): окно без рамки => client == window.
+        let cx = (90.0 * scale) as i32;
+        let cy = phys_h - (26.0 * scale) as i32;
+        // Двигаем реальный курсор (для согласованности position-tracking в winit).
+        let _ = SetCursorPos(rect.left + cx, rect.top + cy);
+        // lParam = MAKELPARAM(client_x, client_y) в physical px; wParam = MK_LBUTTON (0x0001).
+        let lparam = LPARAM((((cy as u32) << 16) | (cx as u32)) as isize);
+        let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(0x0001), lparam);
+        let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lparam);
+        tracing::info!(
+            ?rect,
+            dpi,
+            scale,
+            cx,
+            cy,
+            "qa_click_flyout_pill: click posted"
+        );
+    }
 }
 
 /// Центрировать окно Settings на work area монитора с курсором + перевести в
