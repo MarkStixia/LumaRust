@@ -1544,6 +1544,33 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 });
             }
         });
+        // QA: принудительно показать flyout (не toggle) + активировать, чтобы
+        // focus-loss subclass не скрыл окно сразу после показа.
+        let on_force_flyout: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let flyout_weak = flyout.as_weak();
+            let decor = ensure_flyout_decor.clone();
+            move || {
+                let fw = flyout_weak.clone();
+                let decor = decor.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(f) = fw.upgrade() {
+                        let win = f.window();
+                        let psize = win.size();
+                        let phys_w = psize.width as i32;
+                        let phys_h = psize.height as i32;
+                        let _ = win.show();
+                        decor();
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                            let (x, y) =
+                                win_native::flyout_position_near_taskbar(hwnd, phys_w, phys_h);
+                            win_native::show_flyout_window(hwnd, x, y, phys_w, phys_h);
+                            win_native::set_foreground(hwnd);
+                        }
+                        tracing::info!(phys_w, phys_h, "flyout_force_show: shown + foreground");
+                    }
+                });
+            }
+        });
         let on_change_tray: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.fire());
         let (inc, dec, rst) = {
             let c = cfg_lock(&cfg);
@@ -1743,7 +1770,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         });
         // QA IPC: TCP-слушатель команд `--ui-show` от отдельного процесса-клиента.
         {
-            let ot = on_toggle.clone();
+            let of = on_force_flyout.clone();
             let os = on_settings.clone();
             let ocm = on_context_menu.clone();
             let slot = settings_slot.clone();
@@ -1767,7 +1794,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     let target = String::from_utf8_lossy(&buf[..n]).trim().to_string();
                     let res = dispatch_ui_target(
                         &target,
-                        ot.clone(),
+                        of.clone(),
                         os.clone(),
                         ocm.clone(),
                         slot.clone(),
@@ -1932,13 +1959,13 @@ const UI_SHOW_PORT: u16 = 47831;
 #[cfg(target_os = "windows")]
 fn dispatch_ui_target(
     target: &str,
-    on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_force_flyout: Arc<dyn Fn() + Send + Sync>,
     on_settings: Arc<dyn Fn() + Send + Sync>,
     on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
     settings_slot: Arc<SendSync<Mutex<Option<Settings>>>>,
 ) -> anyhow::Result<()> {
     match target {
-        "flyout" => on_toggle(),
+        "flyout" => on_force_flyout(),
         "tray-menu" => {
             let (cx, cy) = win_native::cursor_pos();
             on_context_menu(cx, cy);

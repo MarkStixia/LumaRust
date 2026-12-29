@@ -473,6 +473,13 @@ pub fn cursor_pos() -> (i32, i32) {
     (pt.x, pt.y)
 }
 
+/// Активировать окно (foreground) — чтобы focus-loss subclass не скрыл его сразу.
+pub fn set_foreground(hwnd: HWND) {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 /// Центрировать окно Settings на work area монитора с курсором + перевести в
 /// foreground (SW_RESTORE + HWND_TOP + SetForegroundWindow). Вызывается при
 /// открытии Settings, чтобы окно появлялось в центре экрана пользователя.
