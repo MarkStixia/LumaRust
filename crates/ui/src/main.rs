@@ -1257,9 +1257,16 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 let dark = s.get_theme() == 0;
                 let mica = win_native::apply_settings_dwm(hwnd, dark);
                 s.set_mica(mica);
-                // Блок 4: центрировать на work area монитора с курсором + в foreground.
-                win_native::focus_and_center_settings(hwnd);
-                win_native::set_window_sun_icon(hwnd);
+                // Popup: toolwindow (нет кнопки в таскбаре) + центрирование + sun-иконка.
+                win_native::apply_settings_popup_full(hwnd);
+                // Отложенный re-apply: winit асинхронно сбрасывает exstyle/position/icon.
+                let h2 = hwnd.0 as usize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    win_native::apply_settings_popup_full(windows::Win32::Foundation::HWND(
+                        h2 as *mut _,
+                    ));
+                });
             }
         }
     });
@@ -1888,8 +1895,14 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             let dark = s.get_theme() == 0;
                             let mica = win_native::apply_settings_dwm(hwnd, dark);
                             s.set_mica(mica);
-                            win_native::focus_and_center_settings(hwnd);
-                            win_native::set_window_sun_icon(hwnd);
+                            win_native::apply_settings_popup_full(hwnd);
+                            let h2 = hwnd.0 as usize;
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                                win_native::apply_settings_popup_full(
+                                    windows::Win32::Foundation::HWND(h2 as *mut _),
+                                );
+                            });
                         }
                     }
                 });

@@ -793,6 +793,34 @@ pub fn focus_and_center_settings(hwnd: HWND) {
     }
 }
 
+/// Settings как popup: toolwindow (нет кнопки-приложения в таскбаре) + центрирование
+/// на work area монитора с курсором + sun-иконка. winit асинхронно переставляет
+/// exstyle/position/icon после show() → применяем сразу И отложенно (см. main.rs).
+pub fn apply_settings_popup_full(hwnd: HWND) {
+    unsafe {
+        // Toolwindow: убрать WS_EX_APPWINDOW, добавить WS_EX_TOOLWINDOW + TOPMOST.
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut nex = (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        if nex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, nex as isize);
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            tracing::debug!(exstyle = format!("0x{:X}", nex), "settings toolwindow applied");
+        }
+        // Центрирование на work area монитора с курсором + foreground.
+        focus_and_center_settings(hwnd);
+        // Sun-иконка (WM_SETICON) — перебиваем дефолтную winit-иконку.
+        set_window_sun_icon(hwnd);
+    }
+}
+
 /// Autostart: запись/удаление значения в `HKCU\...\Run` (путь к текущему exe).
 pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
     unsafe {
