@@ -942,7 +942,15 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                     }
                 };
                 let result: anyhow::Result<()> = async {
-                    worker.set_brightness(&mon_id, state.hardware).await?;
+                    // Аппаратный монитор: фиксируем аппаратную яркость (DDC/CI/WMI/SDR),
+                    // оверлей добавляет Sub-Zero-затемнение поверх. Программный [SW]
+                    // монитор: mon_id == ov_id (один и тот же оверлей), hardware всегда 0
+                    // — отдельный вызов set_brightness(mon_id, 0) мгновенно ставит
+                    // alpha 217 (сплошной чёрный) и мигает перед реальным значением на
+                    // каждом шаге drag. Поэтому для [SW] делаем только overlay-вызов.
+                    if !is_software {
+                        worker.set_brightness(&mon_id, state.hardware).await?;
+                    }
                     worker
                         .set_brightness(&ov_id, state.overlay_brightness)
                         .await?;

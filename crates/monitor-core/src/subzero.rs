@@ -239,4 +239,58 @@ mod tests {
             );
         }
     }
+
+    /// Регрессия чёрного мерцания SW-монитора при drag ползунка.
+    ///
+    /// Баг: UI делал ДВА вызова `set_brightness` на один и тот же оверлей — сначала
+    /// `(hardware = 0, что для [SW] всегда 0)` → `alpha_for_brightness(0) = 217`
+    /// (сплошной чёрный), потом реальное `overlay_brightness`. На каждом шаге drag
+    /// оверлей мигал: чёрный (217) → цель. Фикс: для [SW] только один overlay-вызов.
+    #[test]
+    fn software_drag_overlay_no_black_flash() {
+        // Drag SW-монитора (Sub-Zero выкл): 100 -> 70 -> 40 -> 10.
+        const DRAG: [f32; 4] = [100.0, 70.0, 40.0, 10.0];
+
+        // Багованный план: на каждый шаг [hardware=0, overlay]. Оверлей-поток применяет
+        // alpha_for_brightness к каждому SetBrightness подряд.
+        let buggy: Vec<u8> = DRAG
+            .iter()
+            .flat_map(|&v| {
+                let s = sub_zero_mapping(v, false, true);
+                // hardware-вызов: brightness 0 -> alpha 217 (чёрный spike перед целью).
+                [
+                    alpha_for_brightness(0),
+                    alpha_for_brightness(s.overlay_brightness),
+                ]
+            })
+            .collect();
+
+        // Чёрный spike 217 присутствует на каждом шаге (баг): 217 чередуются с целью.
+        assert_eq!(buggy.len(), 8);
+        for pair in buggy.chunks(2) {
+            assert_eq!(
+                pair[0], 217,
+                "каждый шаг drag должен мигать чёрным первым: {buggy:?}"
+            );
+        }
+
+        // Исправленный план: только overlay-вызов на шаг (без hardware=0 spike).
+        let fixed: Vec<u8> = DRAG
+            .iter()
+            .map(|&v| alpha_for_brightness(sub_zero_mapping(v, false, true).overlay_brightness))
+            .collect();
+
+        // Промежуточные шаги никогда не чёрные (217 только на полном затемнении v=0).
+        for (i, &a) in fixed.iter().enumerate() {
+            if i + 1 < fixed.len() {
+                assert!(a < 217, "чёрный spike на промежуточном шаге {i}: alpha {a}");
+            }
+        }
+        // Alpha монотонно растёт по мере затемнения 100 -> 10 (плавно, без скачков).
+        for w in fixed.windows(2) {
+            assert!(w[0] <= w[1], "alpha не монотонна при затемнении: {fixed:?}");
+        }
+        // Конкретные значения кривой: 100->0, 70->65, 40->130, 10->195.
+        assert_eq!(fixed, vec![0, 65, 130, 195]);
+    }
 }
