@@ -136,13 +136,9 @@ fn dwm_set(
     }
 }
 
-/// Flyout: скругления + transient backdrop (Mica/Acrylic поверх других окон).
+/// Flyout: скругления + transient backdrop (Acrylic/Mica поверх других окон).
 /// Возвращает false, если backdrop не поддерживается (Win10) — UI переключится
-/// на непрозрачный фон из Palette.
-///
-/// Временно не вызывается (сплошной фон flyout'а); вернём для Mica после
-/// проверки на реальном железе.
-#[allow(dead_code)]
+/// на сплошной фон из Palette.
 pub fn apply_flyout_backdrop(hwnd: HWND) -> bool {
     let corner = dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
     let backdrop = dwm_set(

@@ -230,9 +230,14 @@ export component Flyout inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        // Временно сплошной фон (без прозрачности/Mica) — чтобы flyout не был
-        // чёрным квадратиком, пока DWM-backdrop не подтверждён на реальном железе.
-        background: palette.surface-flyout;
+        // Win11: при активном Acrylic-backdrop фон полупрозрачный — системное размытие
+        // просвечивает сквозь него; иначе — сплошной фон Palette. Скругление 8px даёт
+        // фирменные углы Windows 11 (дублирует DWMWCP_ROUND на уровне Slint, так что
+        // углы скруглены даже если DWM-backdrop не применился).
+        border-radius: 8px;
+        background: root.mica ? transparent : palette.surface-flyout;
+        border-color: palette.stroke;
+        border-width: root.mica ? 1px : 0px;
 
         VerticalBox {
             // Растягиваем на всю высоту окна: тогда ScrollView (vertical-stretch: 1)

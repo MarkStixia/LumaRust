@@ -1023,9 +1023,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
-            // Временно: сплошной фон Palette.surface-flyout (без Mica/Acrylic и
-            // прозрачности) — чтобы flyout не был «чёрным квадратиком» до отрисовки.
-            flyout.set_mica(false);
+            // Win11: скругления углов + Acrylic/transient backdrop (системное размытие
+            // просвечивает через полупрозрачный фон Slint). Если backdrop не
+            // поддерживается (Win10) — mica=false, flyout откатится на сплошной фон Palette.
+            let mica = win_native::apply_flyout_backdrop(hwnd);
+            flyout.set_mica(mica);
             win_native::make_flyout_toolwindow_topmost(hwnd);
             let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
                 let flyout_weak = flyout.as_weak();
