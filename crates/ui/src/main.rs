@@ -1713,21 +1713,35 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
         let on_power_rescan = on_power_rescan.clone();
         let flyout_weak = flyout.as_weak();
         move || {
-            if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return; // декор уже применён при первом показе
-            }
             let dark = flyout_weak
                 .upgrade()
                 .map(|f| f.get_theme() == 0)
                 .unwrap_or(true);
             if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
                 win_native::apply_flyout_dwm(hwnd, dark);
+                // Toolwindow+topmost применяем КАЖДЫЙ показ: winit асинхронно ставит
+                // WS_EX_APPWINDOW после show (окно становится app-window с кнопкой в таскбаре),
+                // поэтому один-shot патч затирается. Плюс отложенный re-apply (250ms),
+                // чтобы перебить асинхронный winit-reset стилей.
                 win_native::make_flyout_toolwindow_topmost(hwnd);
-                win_native::subclass_hide_on_focus_loss(
-                    hwnd,
-                    on_hide.clone(),
-                    on_power_rescan.clone(),
-                );
+                // HWND — struct(*mut c_void), не Send; для потока конвертируем через usize.
+                let h2 = hwnd.0 as usize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    win_native::set_toolwindow_style_early(windows::Win32::Foundation::HWND(
+                        h2 as *mut _,
+                    ));
+                });
+            }
+            // Subclass — один-shot (не пересубклассивать тот же HWND).
+            if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust") {
+                    win_native::subclass_hide_on_focus_loss(
+                        hwnd,
+                        on_hide.clone(),
+                        on_power_rescan.clone(),
+                    );
+                }
             }
         }
     });

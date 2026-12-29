@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_DISPLAYCHANGE, WM_KILLFOCUS,
-    WM_POWERBROADCAST, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_POWERBROADCAST, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Ключ autostart в реестре (HKCU\Software\Microsoft\Windows\CurrentVersion\Run).
@@ -507,6 +507,17 @@ unsafe extern "system" fn flyout_wndproc(
                 }
             });
         }
+        WM_WINDOWPOSCHANGED => {
+            // winit при каждом set_window_flags (show/hide/focus) делает
+            // SetWindowLongW(GWL_EXSTYLE, …WS_EX_APPWINDOW…) + SetWindowPos(FRAMECHANGED),
+            // сбрасывая наш WS_EX_TOOLWINDOW → окно становится app-window с кнопкой в таскбаре.
+            // Пере-применяем TOOLWINDOW на WM_WINDOWPOSCHANGED. SetWindowLongPtrW(EXSTYLE)
+            // само WM_WINDOWPOSCHANGED не посылает → рекурсии нет.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 == 0 || ex & WS_EX_APPWINDOW.0 != 0 {
+                set_toolwindow_style_early(hwnd);
+            }
+        }
         _ => {}
     }
     // Копируем orig из borrow и ОСВОБОЖДАЕМ guard до CallWindowProcW: иначе
@@ -566,6 +577,13 @@ unsafe extern "system" fn menu_wndproc(
                         (c.on_hide)();
                     }
                 });
+            }
+        }
+        WM_WINDOWPOSCHANGED => {
+            // Аналог flyout: пере-применяем TOOLWINDOW после winit EXSTYLE-reset.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 == 0 || ex & WS_EX_APPWINDOW.0 != 0 {
+                set_toolwindow_style_early(hwnd);
             }
         }
         _ => {}

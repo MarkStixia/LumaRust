@@ -1,14 +1,8 @@
-$ErrorActionPreference = "Continue"
-del I:/tmp/shot.done,I:/tmp/shot_flyout.png,I:/tmp/shot_debug.txt,I:/tmp/shot_flyout.err -ErrorAction SilentlyContinue
-& 'I:/LumaRust/target/release/lumarust.exe' --ui-show flyout *> I:/tmp/uishow.out
-Write-Output "=== uishow.out ==="
-Get-Content I:/tmp/uishow.out -ErrorAction SilentlyContinue
-Set-Content I:/tmp/shot_target.txt 'flyout'
+# QA показать flyout, потом LumaShot target=flyout (session 1).
+try { $c=New-Object Net.Sockets.TcpClient("127.0.0.1",47831); $s=$c.GetStream(); $w=New-Object IO.StreamWriter($s); $w.Write("flyout"); $w.Flush(); Start-Sleep -Milliseconds 300; $c.Close(); Write-Output "QA flyout sent" } catch { Write-Output "QA fail: $_" }
+Set-Content I:/tmp/shot_target.txt 'flyout' -NoNewline
+Remove-Item I:/tmp/shot.done,I:/tmp/shot_flyout.png,I:/tmp/shot_flyout.err,I:/tmp/shot_debug.txt -Force -ErrorAction SilentlyContinue
 schtasks /run /tn "LumaShot" | Out-Null
-Start-Sleep -Seconds 9
-Write-Output "=== shot.done ==="
-Get-Content I:/tmp/shot.done -ErrorAction SilentlyContinue
-Write-Output "=== shot_debug ==="
-Get-Content I:/tmp/shot_debug.txt -ErrorAction SilentlyContinue
-$fi = Get-Item I:/tmp/shot_flyout.png -ErrorAction SilentlyContinue
-if ($fi) { Write-Output ("png bytes=" + $fi.Length + " mtime=" + $fi.LastWriteTime) } else { Write-Output "NO PNG" }
+for ($i=0; $i -lt 24; $i++) { Start-Sleep -Milliseconds 500; if (Test-Path I:/tmp/shot.done) { break } }
+if (Test-Path I:/tmp/shot.done) { Write-Output "SHOT DONE"; Get-Content I:/tmp/shot_debug.txt -ErrorAction SilentlyContinue } else { Write-Output "TIMEOUT" }
+if (Test-Path I:/tmp/shot_flyout.err) { Write-Output "--- err ---"; Get-Content I:/tmp/shot_flyout.err }
