@@ -839,7 +839,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             #[cfg(target_os = "windows")]
             if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
                 let dark = theme_from_pref(&cfg_lock(&cfg).theme) == 0;
-                let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                let mica = win_native::apply_settings_dwm(hwnd, dark);
                 s.set_mica(mica);
                 win_native::set_window_sun_icon(hwnd);
             }
@@ -1192,7 +1192,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             #[cfg(target_os = "windows")]
             if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
                 let dark = s.get_theme() == 0;
-                let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                let mica = win_native::apply_settings_dwm(hwnd, dark);
                 s.set_mica(mica);
                 // Блок 4: центрировать на work area монитора с курсором + в foreground.
                 win_native::focus_and_center_settings(hwnd);
@@ -1715,7 +1715,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                         #[cfg(target_os = "windows")]
                         if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Settings") {
                             let dark = s.get_theme() == 0;
-                            let mica = win_native::apply_settings_backdrop(hwnd, dark);
+                            let mica = win_native::apply_settings_dwm(hwnd, dark);
                             s.set_mica(mica);
                             win_native::focus_and_center_settings(hwnd);
                             win_native::set_window_sun_icon(hwnd);

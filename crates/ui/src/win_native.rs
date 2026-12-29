@@ -11,8 +11,8 @@ use std::sync::Arc;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -172,12 +172,25 @@ pub fn apply_flyout_dwm(hwnd: HWND, dark: bool) {
     );
 }
 
-/// Settings: скругления + immersive dark mode + mainwindow backdrop (Mica).
-pub fn apply_settings_backdrop(hwnd: HWND, dark: bool) -> bool {
+/// Settings (Win11): скругления углов (DWMWCP_ROUND) + immersive dark mode +
+/// тонкая рамка. БЕЗ DWMWA_SYSTEMBACKDROP_TYPE (Mica): renderer-software рисует
+/// в сплошной непрозрачный HWND, а Mica-backdrop делал клиентскую зона
+/// прозрачной -> software-рендерерClearToBlack и контент пропадал (чёрное окно).
+/// Вызывается после show(), когда HWND реален.
+pub fn apply_settings_dwm(hwnd: HWND, dark: bool) -> bool {
     let corner = dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
     let dark_ok = dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
-    let backdrop = dwm_set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0 as u32);
-    corner && dark_ok && backdrop
+    // COLORREF 0x00BBGGRR: тёмная / светлая рамка 1px по контуру окна.
+    let border: u32 = if dark { 0x003D_3D3D } else { 0x00D0_D0D0 };
+    let border_ok = dwm_set(hwnd, DWMWA_BORDER_COLOR, border);
+    tracing::info!(
+        corner,
+        dark_ok,
+        border_ok,
+        dark,
+        "settings DWM applied (corner+dark+border, no backdrop)"
+    );
+    corner && dark_ok && border_ok
 }
 
 /// Обновить immersive dark mode при смене темы (окно уже создано).
