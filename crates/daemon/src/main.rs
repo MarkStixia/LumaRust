@@ -98,6 +98,10 @@ async fn main() -> anyhow::Result<()> {
         let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = exit_tx.try_send(());
         });
+        // Standalone-daemon без UI: контекстное меню не показывается, только лог.
+        let on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new(|x, y| {
+            tracing::info!(x, y, "tray context menu requested (no UI in daemon mode)");
+        });
         monitor_core::windows::tray::spawn(
             backend.clone(),
             handle,
@@ -106,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
             on_rescan,
             on_change,
             on_exit,
+            on_context_menu,
         );
         tracing::info!("tray icon + global hotkeys started");
     }

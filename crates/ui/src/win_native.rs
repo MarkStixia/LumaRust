@@ -60,6 +60,11 @@ thread_local! {
     static SUBCLASS: std::cell::RefCell<Option<SubclassCtx>> = const { std::cell::RefCell::new(None) };
 }
 
+// Отдельный subclass-контекст окна меню трея (не конфликтует с flyout).
+thread_local! {
+    static MENU_SUBCLASS: std::cell::RefCell<Option<SubclassCtx>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Контекст поиска окна по заголовку (для EnumWindows-callback, который не может
 /// захватывать переменные — fn-указатель).
 struct FindCtx {
@@ -359,6 +364,78 @@ unsafe extern "system" fn flyout_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
     })
+}
+
+/// Subclass'нуть wndproc окна меню трея: при потере фокуса / деактивации
+/// приложения — скрыть меню (аналог flyout, но свой thread-local контекст).
+pub fn subclass_menu_hide_on_focus_loss(hwnd: HWND, on_hide: Arc<dyn Fn() + Send + Sync>) {
+    unsafe {
+        let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = menu_wndproc;
+        MENU_SUBCLASS.with(|s| {
+            *s.borrow_mut() = Some(SubclassCtx {
+                orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
+                on_hide,
+                last_show_ms: std::cell::Cell::new(0),
+            });
+        });
+    }
+}
+
+unsafe extern "system" fn menu_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KILLFOCUS => {
+            MENU_SUBCLASS.with(|s| {
+                if let Some(c) = s.borrow().as_ref() {
+                    tracing::info!("menu focus_lost: hiding");
+                    (c.on_hide)();
+                }
+            });
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                MENU_SUBCLASS.with(|s| {
+                    if let Some(c) = s.borrow().as_ref() {
+                        tracing::info!("menu app deactivate: hiding");
+                        (c.on_hide)();
+                    }
+                });
+            }
+        }
+        _ => {}
+    }
+    MENU_SUBCLASS.with(|s| {
+        if let Some(c) = s.borrow().as_ref() {
+            let orig: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT> =
+                Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(c.orig));
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    })
+}
+
+/// Показать окно меню трея у курсора (physical px) + DWM-скругление/бордер.
+pub fn show_menu_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        tracing::info!(x, y, phys_w, phys_h, "menu_show: positioned + shown");
+    }
 }
 
 /// Autostart: запись/удаление значения в `HKCU\...\Run` (путь к текущему exe).

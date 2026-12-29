@@ -18,11 +18,10 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, WM_APP, WM_COMMAND, WM_ENDSESSION, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    LoadIconW, PostQuitMessage, RegisterClassExW, TranslateMessage, IDI_APPLICATION, MSG, WM_APP,
+    WM_COMMAND, WM_ENDSESSION, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WNDCLASS_STYLES,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const CLASS_NAME: &str = "LumaRustTray";
@@ -50,6 +49,8 @@ struct Ctx {
     on_change: Arc<dyn Fn() + Send + Sync>,
     /// Пункт меню Exit: завершить приложение целиком.
     on_exit: Arc<dyn Fn() + Send + Sync>,
+    /// ПКМ по иконке трея: показать Slint-меню у курсора (physical px).
+    on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
 }
 
 thread_local! {
@@ -65,6 +66,7 @@ pub fn spawn(
     on_rescan: Arc<dyn Fn() + Send + Sync>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_exit: Arc<dyn Fn() + Send + Sync>,
+    on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("lumarust-tray".to_owned())
@@ -79,6 +81,7 @@ pub fn spawn(
                     on_rescan,
                     on_change,
                     on_exit,
+                    on_context_menu,
                 );
             }
         })
@@ -177,6 +180,7 @@ unsafe fn run_tray_thread(
     on_rescan: Arc<dyn Fn() + Send + Sync>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_exit: Arc<dyn Fn() + Send + Sync>,
+    on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) {
     let class_name = BSTR::from(CLASS_NAME);
     let hinstance = GetModuleHandleW(None)
@@ -224,6 +228,7 @@ unsafe fn run_tray_thread(
             on_rescan,
             on_change,
             on_exit,
+            on_context_menu,
         })
     });
 
@@ -272,8 +277,14 @@ unsafe extern "system" fn tray_wndproc(
                     }
                 });
             } else if event == WM_RBUTTONUP {
-                tracing::info!("tray_click: right button up -> show context menu");
-                show_menu(hwnd);
+                tracing::info!("tray_click: right button up -> show Slint context menu");
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                CTX.with(|cell| {
+                    if let Some(c) = cell.borrow().as_ref() {
+                        (c.on_context_menu)(pt.x, pt.y);
+                    }
+                });
             }
             return LRESULT(0);
         }
@@ -317,23 +328,4 @@ unsafe extern "system" fn tray_wndproc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-/// Показать контекстное меню трея у курсора.
-unsafe fn show_menu(hwnd: HWND) {
-    let menu = CreatePopupMenu().unwrap_or_default();
-    if menu.0.is_null() {
-        return;
-    }
-    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, &BSTR::from("Toggle Flyout"));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &BSTR::from("Settings"));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, &BSTR::from("Rescan"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, &BSTR::from(""));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, &BSTR::from("Quit"));
-
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
-    let _ = DestroyMenu(menu);
 }

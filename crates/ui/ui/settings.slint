@@ -858,3 +858,129 @@ export component Settings inherits Window {
         }
     }
 }
+
+// --- Блок 3: Fluent tray context menu (Slint вместо Win32 TrackPopupMenu) ---
+
+// Строка меню: 32px, hover-подсветка, click -> callback.
+component MenuItem {
+    in property <string> text;
+    in property <int> theme: 0;
+    in property <color> accent: #60CDFF;
+    in property <color> on-accent: #003049;
+    callback clicked;
+
+    palette := Palette {
+        theme: root.theme;
+        accent: root.accent;
+        on-accent: root.on-accent;
+    }
+
+    height: 32px;
+    width: 100%;
+
+    Rectangle {
+        border-radius: 4px;
+        background: touch.has-hover ? palette.hover : transparent;
+        width: 100%;
+        height: 100%;
+
+        Text {
+            text: root.text;
+            color: palette.text-primary;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-alignment: left;
+            x: 10px;
+            y: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// Всплывающее меню трея: lazy-окно (~200×156), строки 32px, DWM-скругление
+// применяется из Rust. Auto-hide: клик по пункту / потеря фокуса / Esc.
+export component TrayMenu inherits Window {
+    in property <int> theme: 0;
+    // Показывать "Hide Flyout" вместо "Show Flyout" в зависимости от состояния.
+    in-out property <bool> flyout-visible: false;
+    callback toggle-clicked;
+    callback rescan-clicked;
+    callback settings-clicked;
+    callback quit-clicked;
+    callback esc-pressed;
+
+    palette := Palette {
+        theme: root.theme;
+        accent: Theme.accent;
+        on-accent: Theme.on-accent;
+    }
+
+    title: "LumaRust Menu";
+    width: 200px;
+    height: 152px;
+    no-frame: true;
+    background: palette.surface-flyout;
+
+    // Esc — скрыть меню (обработка в Rust через esc-pressed).
+    forward-focus: scope;
+    scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.esc-pressed();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 6px;
+        spacing: 0;
+
+        MenuItem {
+            text: root.flyout-visible ? "Hide Flyout" : "Show Flyout";
+            theme: root.theme;
+            accent: Theme.accent;
+            on-accent: Theme.on-accent;
+            clicked => { root.toggle-clicked(); }
+        }
+        MenuItem {
+            text: "Rescan";
+            theme: root.theme;
+            accent: Theme.accent;
+            on-accent: Theme.on-accent;
+            clicked => { root.rescan-clicked(); }
+        }
+        MenuItem {
+            text: "Settings";
+            theme: root.theme;
+            accent: Theme.accent;
+            on-accent: Theme.on-accent;
+            clicked => { root.settings-clicked(); }
+        }
+        // Separator
+        Rectangle {
+            height: 1px;
+            width: 100%;
+            background: palette.stroke;
+        }
+        MenuItem {
+            text: "Quit";
+            theme: root.theme;
+            accent: Theme.accent;
+            on-accent: Theme.on-accent;
+            clicked => { root.quit-clicked(); }
+        }
+    }
+}

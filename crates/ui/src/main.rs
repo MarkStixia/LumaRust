@@ -1510,6 +1510,110 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 });
             }
         });
+        // Блок 3: lazy-окно TrayMenu + колбэк ПКМ по иконке трея (Slint-меню
+        // вместо Win32 TrackPopupMenu). Меню создаётся при первом ПКМ, позиционируется
+        // у курсора (above-left, clamp в экран), auto-hide на клик/Esc/потерю фокуса.
+        let menu_slot: Arc<SendSync<Mutex<Option<TrayMenu>>>> =
+            Arc::new(SendSync(Mutex::new(None)));
+        let on_context_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new({
+            let menu_slot = menu_slot.clone();
+            let flyout_weak = flyout.as_weak();
+            let on_toggle = on_toggle.clone();
+            let on_settings = on_settings.clone();
+            let on_rescan = on_rescan.clone();
+            let on_exit = on_exit.clone();
+            let cfg_m = cfg.clone();
+            move |cx, cy| {
+                let slot = menu_slot.clone();
+                let fw = flyout_weak.clone();
+                let ot = on_toggle.clone();
+                let os = on_settings.clone();
+                let or = on_rescan.clone();
+                let ox = on_exit.clone();
+                let cfg_c = cfg_m.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.is_none() {
+                        let m = TrayMenu::new().expect("TrayMenu::new failed");
+                        let hide: Arc<dyn Fn() + Send + Sync> = Arc::new({
+                            let mw = m.as_weak();
+                            move || {
+                                if let Some(mm) = mw.upgrade() {
+                                    let _ = mm.window().hide();
+                                }
+                            }
+                        });
+                        m.on_toggle_clicked({
+                            let hide = hide.clone();
+                            move || {
+                                ot();
+                                hide();
+                            }
+                        });
+                        m.on_rescan_clicked({
+                            let hide = hide.clone();
+                            move || {
+                                or();
+                                hide();
+                            }
+                        });
+                        m.on_settings_clicked({
+                            let hide = hide.clone();
+                            move || {
+                                os();
+                                hide();
+                            }
+                        });
+                        m.on_quit_clicked({
+                            let hide = hide.clone();
+                            move || {
+                                ox();
+                                hide();
+                            }
+                        });
+                        m.on_esc_pressed({
+                            let hide = hide.clone();
+                            move || {
+                                hide();
+                            }
+                        });
+                        *g = Some(m);
+                    }
+                    if let Some(m) = g.as_ref() {
+                        let win = m.window();
+                        let scale = win.scale_factor();
+                        let phys_w = (200.0 * scale) as i32;
+                        let phys_h = (152.0 * scale) as i32;
+                        // Меню открывается above-left от курсора (трей у нижнего края).
+                        let x = (cx - phys_w).max(0);
+                        let y = (cy - phys_h).max(0);
+                        let visible = fw
+                            .upgrade()
+                            .map(|f| f.window().is_visible())
+                            .unwrap_or(false);
+                        m.set_flyout_visible(visible);
+                        let theme = theme_from_pref(&cfg_lock(&cfg_c).theme);
+                        m.set_theme(theme);
+                        let _ = win.show();
+                        if let Some(hwnd) = win_native::find_hwnd_by_title("LumaRust Menu") {
+                            let dark = theme == 0;
+                            win_native::apply_flyout_dwm(hwnd, dark);
+                            win_native::make_flyout_toolwindow_topmost(hwnd);
+                            let hide_cb: Arc<dyn Fn() + Send + Sync> = Arc::new({
+                                let mw = m.as_weak();
+                                move || {
+                                    if let Some(mm) = mw.upgrade() {
+                                        let _ = mm.window().hide();
+                                    }
+                                }
+                            });
+                            win_native::subclass_menu_hide_on_focus_loss(hwnd, hide_cb);
+                            win_native::show_menu_window(hwnd, x, y, phys_w, phys_h);
+                        }
+                    }
+                });
+            }
+        });
         let _tray_handle = monitor_core::windows::tray::spawn(
             backend.clone(),
             handle_tray,
@@ -1518,6 +1622,7 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
             on_rescan,
             on_change_tray,
             on_exit,
+            on_context_menu,
         );
         tracing::info!("tray created + global hotkeys started");
     }
