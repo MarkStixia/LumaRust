@@ -653,13 +653,18 @@ unsafe extern "system" fn settings_wndproc(
             // Sun-иконка: WM_SETICON перебивает дефолтную winit-иконку. Кеш HICON —
             // дёргать create_app_icon на каждом poschange дорого.
             let icon = cached_sun_icon();
+            tracing::info!(
+                "settings wndproc WM_WINDOWPOSCHANGED: exstyle={:#x} icon_valid={}",
+                ex,
+                !icon.is_invalid()
+            );
             if !icon.is_invalid() {
                 use windows::Win32::Foundation::{LPARAM, WPARAM as W};
                 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETICON};
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(W(0)), Some(LPARAM(icon.0 as isize)));
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(W(1)), Some(LPARAM(icon.0 as isize)));
+                tracing::info!("settings WM_SETICON sun applied hwnd={:?} icon={:?}", hwnd, icon);
             }
-            tracing::debug!("settings wndproc: exstyle={:#x} centered+icon applied", ex);
         }
         _ => {}
     }
