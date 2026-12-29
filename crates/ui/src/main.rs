@@ -21,6 +21,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+/// One-shot gate: Settings subclass'ается один раз (окно переиспользуется;
+/// ре-subclass записал бы orig = свой же wndproc → рекурсивный CallWindowProcW).
+static SETTINGS_SUBCLASSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -1259,6 +1264,11 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                 s.set_mica(mica);
                 // Popup: toolwindow (нет кнопки в таскбаре) + центрирование + sun-иконка.
                 win_native::apply_settings_popup_full(hwnd);
+                // One-shot subclass: непрерывно держим toolwindow + sun-иконку на
+                // WM_WINDOWPOSCHANGED (перебиваем асинхронный winit reset).
+                if !SETTINGS_SUBCLASSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    win_native::subclass_settings_popup(hwnd);
+                }
                 // Отложенный многократный re-apply: winit асинхронно сбрасывает
                 // exstyle/position/icon после show() — перебиваем серией попыток.
                 let h2 = hwnd.0 as usize;
@@ -1898,6 +1908,9 @@ fn run_gui(cli: &Cli) -> anyhow::Result<()> {
                             let mica = win_native::apply_settings_dwm(hwnd, dark);
                             s.set_mica(mica);
                             win_native::apply_settings_popup_full(hwnd);
+                            if !SETTINGS_SUBCLASSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                win_native::subclass_settings_popup(hwnd);
+                            }
                             let h2 = hwnd.0 as usize;
                             std::thread::spawn(move || {
                                 let h = windows::Win32::Foundation::HWND(h2 as *mut _);

@@ -74,6 +74,21 @@ thread_local! {
     static MENU_SUBCLASS: std::cell::RefCell<Option<SubclassCtx>> = const { std::cell::RefCell::new(None) };
 }
 
+// Subclass окна Settings: принудительно держим toolwindow exstyle + sun-иконку
+// (winit асинхронно сбрасывает их на WM_SETICON/EXSTYLE после show/focus).
+thread_local! {
+    static SETTINGS_SUBCLASS: std::cell::RefCell<Option<SubclassCtx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Кеш sun-иконки (HICON как isize): create_app_icon аллоцирует DIB+CreateIconIndirect,
+/// дёргать его на каждом WM_WINDOWPOSCHANGED дорого — создаём один раз.
+fn cached_sun_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+    static CACHE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let v = *CACHE.get_or_init(|| unsafe { monitor_core::windows::tray::create_app_icon() }.0 as isize);
+    HICON(v as *mut core::ffi::c_void)
+}
+
 /// Контекст поиска окна по заголовку (для EnumWindows-callback, который не может
 /// захватывать переменные — fn-указатель).
 struct FindCtx {
@@ -600,6 +615,60 @@ unsafe extern "system" fn menu_wndproc(
     }
 }
 
+/// Subclass'нуть окно Settings: на каждом WM_WINDOWPOSCHANGED принудительно
+/// держим toolwindow exstyle (нет кнопки в таскбаре) + sun-иконку (WM_SETICON).
+/// winit асинхронно сбрасывает их после show/focus — перебиваем непрерывно.
+pub fn subclass_settings_popup(hwnd: HWND) {
+    unsafe {
+        let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            settings_wndproc;
+        SETTINGS_SUBCLASS.with(|s| {
+            *s.borrow_mut() = Some(SubclassCtx {
+                orig: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as isize),
+                on_hide: Arc::new(|| {}),
+                on_power_rescan: Arc::new(|| {}),
+                last_show_ms: std::cell::Cell::new(0),
+            });
+        });
+    }
+}
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_WINDOWPOSCHANGED => {
+            // Toolwindow: убрать APPWINDOW, добавить TOOLWINDOW (idempotent).
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 == 0 || ex & WS_EX_APPWINDOW.0 != 0 {
+                set_toolwindow_style_early(hwnd);
+            }
+            // Sun-иконка: WM_SETICON перебивает дефолтную winit-иконку. Кеш HICON —
+            // дёргать create_app_icon на каждом poschange дорого.
+            let icon = cached_sun_icon();
+            if !icon.is_invalid() {
+                use windows::Win32::Foundation::{LPARAM, WPARAM as W};
+                use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETICON};
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(W(0)), Some(LPARAM(icon.0 as isize)));
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(W(1)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+        _ => {}
+    }
+    let orig = SETTINGS_SUBCLASS.with(|s| s.borrow().as_ref().map(|c| c.orig));
+    match orig {
+        Some(o) => {
+            let orig: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(o);
+            CallWindowProcW(Some(orig), hwnd, msg, wparam, lparam)
+        }
+        None => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 /// Показать окно меню трея у курсора (physical px) + DWM-скругление/бордер.
 pub fn show_menu_window(hwnd: HWND, x: i32, y: i32, phys_w: i32, phys_h: i32) {
     unsafe {
@@ -800,7 +869,7 @@ pub fn apply_settings_popup_full(hwnd: HWND) {
     unsafe {
         // Toolwindow: убрать WS_EX_APPWINDOW, добавить WS_EX_TOOLWINDOW + TOPMOST.
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let mut nex = (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        let nex = (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
         if nex != ex {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, nex as isize);
             SetWindowPos(
