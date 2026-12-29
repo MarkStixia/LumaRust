@@ -260,6 +260,16 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
         .filter(|m| m.connection == ConnectionType::DdcCi)
         .filter_map(|m| m.id.0.strip_prefix("ddcci|").map(str::to_string))
         .collect();
+    // Активные HMONITOR (EnumDisplayMonitors). У такого дисплея работает [SW]-оверлей
+    // (программное затемнение через gamma/alpha), а SDR white level на внешних SDR-
+    // панелях — no-op: GET_SDR_WHITE_LEVEL возвращает дефолт (~1000 нит), а
+    // SetSdrWhiteLevel ничего реально не меняет. Поэтому SDR оставляем только для
+    // дисплеев без хендла (виртуальные/headless); у остальных non-DDC/CI дисплеев
+    // приоритет — [SW]-оверлей (тот режим, в котором монитор работал раньше).
+    let handle_gdi: Vec<String> = unsafe { display::enumerate_monitor_handles() }
+        .iter()
+        .filter_map(|h| unsafe { display::monitor_info_ex(*h).map(|(sz, _)| sz) })
+        .collect();
     for d in displays {
         if ddcci_paths.iter().any(|p| p == &d.device_path) {
             continue;
@@ -268,6 +278,11 @@ fn list_monitors_blocking() -> Result<Vec<MonitorInfo>, BackendError> {
         // а SDR device_path — DisplayConfig-путь (`\\?\DISPLAY#SKG32C5#...`). Это
         // тот же физический дисплей; не дублируем, если уже покрыт DDC/CI.
         if !d.gdi_device_name.is_empty() && ddcci_paths.iter().any(|p| p == &d.gdi_device_name) {
+            continue;
+        }
+        // Дисплей с активным HMONITOR уйдёт в [SW]-оверлей (list_monitors_with_overlay),
+        // не дублируем его SDR-записью.
+        if !d.gdi_device_name.is_empty() && handle_gdi.iter().any(|h| h == &d.gdi_device_name) {
             continue;
         }
         // get_sdr_white_level отвечает только на HDR-панелях; SDR-мониторы отсеиваются.
